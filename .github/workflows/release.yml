@@ -62,7 +62,10 @@ jobs:
           if-no-files-found: error
 
   # musl builds, for Alpine and anything else without glibc. Built inside Alpine so the
-  # toolchain matches the C libraries the binary will link against.
+  # toolchain matches the C libraries the binary will link against, but driven with
+  # `docker run` instead of a container job: JavaScript actions cannot run in Alpine
+  # containers on arm64 runners. Linking stays dynamic because Alpine ships no static
+  # wayland libraries, so these binaries need a musl loader (Alpine, postmarketOS, ...).
   build-musl:
     strategy:
       fail-fast: false
@@ -71,10 +74,7 @@ jobs:
           - { runner: ubuntu-24.04, arch: x86_64 }
           - { runner: ubuntu-24.04-arm, arch: aarch64 }
     runs-on: ${{ matrix.runner }}
-    container: alpine:3.22
     steps:
-      - name: system dependencies
-        run: apk add --no-cache bash build-base cmake curl git pkgconf python3 wayland-dev libffi-dev
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
@@ -83,12 +83,21 @@ jobs:
           tag="${{ inputs.tag || github.ref_name }}"
           echo "TAG=${tag}" >> "$GITHUB_ENV"
           echo "VERSION=${tag#v}" >> "$GITHUB_ENV"
-      - name: build
+      - name: build inside alpine
         run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | sh -s -- -y --profile minimal --default-toolchain stable
-          . "$HOME/.cargo/env"
-          cargo build --release --locked --features vendored-shaderc
+          docker run --rm --user root \
+            -v "$PWD":/src -w /src \
+            -e RUSTFLAGS="-C target-feature=-crt-static" \
+            alpine:3.22 sh -euxc '
+              apk add --no-cache bash build-base cmake curl git pkgconf python3 wayland-dev libffi-dev
+              curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs \
+                | sh -s -- -y --profile minimal --default-toolchain stable
+              . "$HOME/.cargo/env"
+              cargo build --release --locked --features vendored-shaderc
+            '
+          # Written by root inside the container; the staging steps below run as the
+          # runner user, so hand the output back.
+          sudo chown -R "$(id -u):$(id -g)" target
       - name: stage
         run: |
           name="welp-${VERSION}-linux-${{ matrix.arch }}-musl"
