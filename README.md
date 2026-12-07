@@ -101,6 +101,9 @@ vec2 ww_px(vec2 duv);           // desktop uv -> desktop pixels
 vec2 ww_local(vec2 duv);        // desktop uv -> 0..1 across this output only
 vec4 ww_from(vec2 duv);         // previous wallpaper at a desktop position
 vec4 ww_to(vec2 duv);           // next wallpaper at a desktop position
+vec2 ww_picture(vec2 duv);      // desktop uv -> 0..1 over the picture (see below)
+vec4 ww_from_p(vec2 puv);       // previous wallpaper at a picture position
+vec4 ww_to_p(vec2 puv);         // next wallpaper at a picture position
 float ww_dist(vec2 duv);        // 0 at u_origin, 1 at the farthest corner
 float ww_hash(vec2 p);          // stable 0..1 noise
 
@@ -111,6 +114,13 @@ void main() { /* write gl_FragColor */ }
 free: a circle is one circle, a wipe is one edge, and both carry on into the next
 monitor instead of starting over on each screen. `ww_from`/`ww_to` take desktop uv
 too and do the right thing for whichever image plane is selected.
+
+A shader that *moves the picture* rather than drawing a shape over it should work in
+**picture space**: `ww_picture(v_uv)` is 0..1 over the image the plane chose, so 1.0
+is one panel width with `per-output` and the whole desktop with `desktop`, and
+`ww_from_p`/`ww_to_p` sample there. Shifting desktop uv instead moves a panel's
+picture by a fraction of the desktop width, runs it off the end of its own crop and
+clamps most of that screen to its edge column.
 
 A minimal example — `crossfade.frag`:
 
@@ -192,7 +202,7 @@ centre of the desktop.
 
 | plane | what you get |
 |---|---|
-| `per-output` (default) | each monitor cover-crops the wallpaper to itself; the transition shape still spans the desktop |
+| `per-output` (default) | each monitor cover-crops the wallpaper to itself; the transition shape still spans the desktop, and a scroll moves each screen's own picture by its own width |
 | `desktop` | the wallpaper is one picture over the desktop bounding box, so during slide/zoom the content flows across the bezel with no seam |
 
 ```sh
