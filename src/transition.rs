@@ -284,8 +284,9 @@ impl Canvas {
 }
 
 /// Where a radial transition starts.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum OriginSpec {
+    #[default]
     Center,
     TopLeft,
     TopRight,
@@ -298,12 +299,6 @@ pub enum OriginSpec {
     Cursor,
     /// An exact point in desktop pixels.
     Point(f32, f32),
-}
-
-impl Default for OriginSpec {
-    fn default() -> Self {
-        OriginSpec::Center
-    }
 }
 
 impl OriginSpec {
@@ -984,6 +979,7 @@ mod tests {
 
     /// Render one whole desktop in a single pass (the reference any multi-monitor
     /// render must reproduce when its outputs are stitched back together).
+    #[allow(clippy::too_many_arguments)]
     fn render(
         kind: Builtin,
         canvas: &Canvas,

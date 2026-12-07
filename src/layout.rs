@@ -44,13 +44,18 @@ impl Compositor {
 
     /// Ask the compositor for its current head positions.
     pub fn query(self) -> Result<Vec<HeadPos>, String> {
-        let (program, args, parser): (&str, &[&str], fn(&str) -> Result<Vec<HeadPos>, String>) =
-            match self {
-                Compositor::Hyprland => ("hyprctl", &["-j", "monitors"], parse_hyprland),
-                Compositor::Sway => ("swaymsg", &["-t", "get_outputs", "-r"], parse_sway),
-                Compositor::Niri => ("niri", &["msg", "-j", "outputs"], parse_niri),
-                Compositor::Unknown => return Err("compositor not recognised".into()),
-            };
+        // The command to run, its arguments, and the parser for its output.
+        type Query = (
+            &'static str,
+            &'static [&'static str],
+            fn(&str) -> Result<Vec<HeadPos>, String>,
+        );
+        let (program, args, parser): Query = match self {
+            Compositor::Hyprland => ("hyprctl", &["-j", "monitors"], parse_hyprland),
+            Compositor::Sway => ("swaymsg", &["-t", "get_outputs", "-r"], parse_sway),
+            Compositor::Niri => ("niri", &["msg", "-j", "outputs"], parse_niri),
+            Compositor::Unknown => return Err("compositor not recognised".into()),
+        };
 
         let output = Command::new(program)
             .args(args)

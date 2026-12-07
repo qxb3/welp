@@ -359,8 +359,6 @@ fn blend_frame(
         for (chunk_idx, chunk) in dst.chunks_mut(rows * stride).enumerate() {
             let y0 = chunk_idx * rows;
             let y1 = (y0 + rows).min(h);
-            let from = &from[..];
-            let to = &to[..];
             scope.spawn(move || {
                 transition::blend_rows(
                     kind, canvas, progress, from, to, src_w, src_h, w, h, y0, y1, chunk, order,

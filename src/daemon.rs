@@ -137,10 +137,12 @@ impl Output {
     }
 }
 
+/// The live render backend. Boxed because the Vulkan state is several kilobytes and
+/// exactly one of these exists for the whole daemon.
 enum Painter {
-    Gl(GlPainter),
-    Vk(VkPainter),
-    Cpu(CpuPainter),
+    Gl(Box<GlPainter>),
+    Vk(Box<VkPainter>),
+    Cpu(Box<CpuPainter>),
 }
 
 impl Painter {
@@ -172,7 +174,11 @@ impl Painter {
         let (bw, bh) = geom.buffer_size();
         match self {
             Painter::Gl(p) => p.ensure_window(id, surface, bw, bh),
-            Painter::Vk(p) => p.ensure_window(id, surface.id().as_ptr() as *mut _, bw as u32, bh as u32),
+            // SAFETY: the surface belongs to this output and outlives the swapchain
+            // built from it.
+            Painter::Vk(p) => unsafe {
+                p.ensure_window(id, surface.id().as_ptr() as *mut _, bw as u32, bh as u32)
+            },
             Painter::Cpu(p) => p.ensure_surface(id, qh, bw, bh),
         }
     }
@@ -311,23 +317,30 @@ impl Daemon {
         let session = Compositor::detect();
 
         let painter = match config.backend {
-            Backend::Gl => Painter::Gl(GlPainter::new(display_ptr(&conn), shaders.clone())?),
-            Backend::Vulkan => Painter::Vk(VkPainter::new(display_ptr(&conn), shaders.clone())?),
+            // SAFETY: the painter keeps `conn`'s display alive for as long as it draws,
+            // and the daemon owns both.
+            Backend::Gl => Painter::Gl(Box::new(unsafe {
+                GlPainter::new(display_ptr(&conn), shaders.clone())?
+            })),
+            Backend::Vulkan => Painter::Vk(Box::new(unsafe {
+                VkPainter::new(display_ptr(&conn), shaders.clone())?
+            })),
             Backend::Cpu => {
                 let shm = shm.clone().ok_or_else(|| {
                     "the compositor does not advertise wl_shm, which the CPU backend needs"
                         .to_string()
                 })?;
-                Painter::Cpu(CpuPainter::new(shm))
+                Painter::Cpu(Box::new(CpuPainter::new(shm)))
             }
-            Backend::Auto => match GlPainter::new(display_ptr(&conn), shaders.clone()) {
-                Ok(gl) => Painter::Gl(gl),
+            // SAFETY: as above; the display outlives the painter.
+            Backend::Auto => match unsafe { GlPainter::new(display_ptr(&conn), shaders.clone()) } {
+                Ok(gl) => Painter::Gl(Box::new(gl)),
                 Err(e) => {
                     let shm = shm.clone().ok_or_else(|| {
                         format!("GPU backend unavailable ({e}) and wl_shm is missing")
                     })?;
                     eprintln!("welp: GPU backend unavailable ({e}); falling back to CPU");
-                    Painter::Cpu(CpuPainter::new(shm))
+                    Painter::Cpu(Box::new(CpuPainter::new(shm)))
                 }
             },
         };
@@ -1128,10 +1141,10 @@ impl Dispatch<WlRegistry, GlobalListContents> for Daemon {
         _qh: &QueueHandle<Self>,
     ) {
         match event {
-            wl_registry::Event::Global { name, interface, version } => {
-                if interface == "wl_output" {
-                    state.create_output(name, version);
-                }
+            wl_registry::Event::Global { name, interface, version }
+                if interface == "wl_output" =>
+            {
+                state.create_output(name, version);
             }
             wl_registry::Event::GlobalRemove { name } => {
                 state.remove_output_by_registry_name(name);
@@ -1162,21 +1175,19 @@ impl Dispatch<WlOutput, OutputId> for Daemon {
                     _ => {}
                 }
             }
-            wl_output::Event::Scale { factor } => {
-                if factor > 0 && factor != out.scale {
-                    out.scale = factor;
-                    out.surface.set_buffer_scale(factor);
-                    // Buffer geometry changed: the painter must rebuild its buffers.
-                    let (id, surface, size, configured) =
-                        (out.id, out.surface.clone(), out.size, out.configured);
-                    if configured {
-                        let scale = out.scale;
-                        let qh = state.qh.clone();
-                        if let Err(e) = state.painter.ensure(id, &surface, size, scale, &qh) {
-                            eprintln!("welp: cannot resize output {id}: {e}");
-                        }
-                        state.outputs[pos].needs_paint = true;
+            wl_output::Event::Scale { factor } if factor > 0 && factor != out.scale => {
+                out.scale = factor;
+                out.surface.set_buffer_scale(factor);
+                // Buffer geometry changed: the painter must rebuild its buffers.
+                let (id, surface, size, configured) =
+                    (out.id, out.surface.clone(), out.size, out.configured);
+                if configured {
+                    let scale = out.scale;
+                    let qh = state.qh.clone();
+                    if let Err(e) = state.painter.ensure(id, &surface, size, scale, &qh) {
+                        eprintln!("welp: cannot resize output {id}: {e}");
                     }
+                    state.outputs[pos].needs_paint = true;
                 }
             }
             wl_output::Event::Name { name } => out.name = name,
@@ -1215,11 +1226,7 @@ impl Dispatch<ZwlrLayerSurfaceV1, OutputId> for Daemon {
                 } else {
                     (1920, 1080)
                 };
-                let size = if width > 0 && height > 0 {
-                    (width as u32, height as u32)
-                } else {
-                    fallback
-                };
+                let size = if width > 0 && height > 0 { (width, height) } else { fallback };
                 {
                     let out = &mut state.outputs[pos];
                     out.size = size;

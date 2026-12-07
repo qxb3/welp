@@ -28,8 +28,7 @@ const FRAMES_IN_FLIGHT: usize = 2;
 const PARAM_SIZE: u32 = 88;
 
 fn main_cstr() -> &'static CStr {
-    // SAFETY: no interior NUL.
-    unsafe { CStr::from_bytes_with_nul_unchecked(b"main\0") }
+    c"main"
 }
 
 fn color_range() -> vk::ImageSubresourceRange {
@@ -131,10 +130,13 @@ struct Push {
 }
 
 impl VkPainter {
-    pub fn new(display_ptr: *mut c_void, shaders: ShaderLibrary) -> Result<VkPainter, String> {
-        // SAFETY: every call below is checked and objects are owned by the painter,
-        // which is dropped before the wl_display it draws to.
-        unsafe { VkPainter::create(display_ptr, shaders) }
+    /// # Safety
+    /// `display_ptr` must be a live `wl_display` that outlives the returned painter.
+    pub unsafe fn new(
+        display_ptr: *mut c_void,
+        shaders: ShaderLibrary,
+    ) -> Result<VkPainter, String> {
+        VkPainter::create(display_ptr, shaders)
     }
 
     unsafe fn create(
@@ -143,7 +145,7 @@ impl VkPainter {
     ) -> Result<VkPainter, String> {
         let entry = ash::Entry::load().map_err(|e| format!("cannot load libvulkan: {e}"))?;
         let instance = {
-            let app_name = CStr::from_bytes_with_nul(b"welp\0").unwrap();
+            let app_name = c"welp";
             let app_info = vk::ApplicationInfo::default()
                 .application_name(app_name)
                 .api_version(vk::make_api_version(0, 1, 1, 0));
@@ -349,7 +351,10 @@ impl VkPainter {
         &self.info
     }
 
-    pub fn ensure_window(
+    /// # Safety
+    /// `surface_ptr` must be a live `wl_surface` that outlives the swapchain built for
+    /// it.
+    pub unsafe fn ensure_window(
         &mut self,
         id: usize,
         surface_ptr: *mut c_void,
@@ -954,15 +959,9 @@ impl VkPainter {
     }
 
     pub fn paint(&mut self, id: usize, scene: &Scene, dump: Option<&Path>) -> Result<(), String> {
-        let to = match unsafe { self.texture_for(scene.to) } {
-            Ok(t) => t,
-            Err(e) => return Err(e),
-        };
+        let to = unsafe { self.texture_for(scene.to) }?;
         let from = match scene.from {
-            Some(path) => match unsafe { self.texture_for(path) } {
-                Ok(t) => t,
-                Err(e) => return Err(e),
-            },
+            Some(path) => unsafe { self.texture_for(path) }?,
             None => to.clone(),
         };
         let Some(mut win) = self.windows.remove(&id) else {

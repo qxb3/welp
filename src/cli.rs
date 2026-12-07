@@ -156,7 +156,7 @@ fn list_transitions() {
         println!("{name}");
     }
     for name in lib.custom_names() {
-        if !Builtin::from_name(&name).is_some() {
+        if Builtin::from_name(&name).is_none() {
             println!("{name}");
         }
     }

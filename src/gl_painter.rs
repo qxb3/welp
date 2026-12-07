@@ -111,7 +111,12 @@ pub struct GlPainter {
 }
 
 impl GlPainter {
-    pub fn new(display_ptr: *mut c_void, shaders: ShaderLibrary) -> Result<GlPainter, String> {
+    /// # Safety
+    /// `display_ptr` must be a live `wl_display` that outlives the returned painter.
+    pub unsafe fn new(
+        display_ptr: *mut c_void,
+        shaders: ShaderLibrary,
+    ) -> Result<GlPainter, String> {
         // SAFETY: `display_ptr` is the live wl_display owned by the connection, which
         // outlives the painter (the daemon owns both).
         unsafe {
