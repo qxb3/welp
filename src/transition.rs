@@ -32,6 +32,9 @@
 //! vec2 ww_local(vec2 duv);        // desktop uv -> this output's 0..1 uv
 //! vec4 ww_from(vec2 duv);         // previous wallpaper, sampled through the image plane
 //! vec4 ww_to(vec2 duv);           // next wallpaper
+//! vec2 ww_picture(vec2 duv);      // desktop uv -> picture uv (below)
+//! vec4 ww_from_p(vec2 puv);       // previous wallpaper at a picture uv
+//! vec4 ww_to_p(vec2 puv);         // next wallpaper at a picture uv
 //! float ww_dist(vec2 duv);        // 0 at u_origin, 1 at the farthest desktop corner
 //! float ww_hash(vec2 p);          // stable 0..1 noise
 //! ```
@@ -45,6 +48,13 @@
 //!   mapped through this output's crop.
 //! * [`Plane::Desktop`] — the wallpaper is one picture over the whole desktop; every
 //!   output samples the same rect, so content moves across the bezel seamlessly.
+//!
+//! A preset that moves the picture (slide) works in **picture space** — `ww_picture`
+//! maps a desktop uv to 0..1 over the picture the plane chose — because 1.0 there is
+//! one panel width per-output but the whole desktop for a spanning picture. Shifting a
+//! desktop uv instead moves a panel's picture by a fraction of the desktop width, which
+//! runs it off the end of its own crop and clamps most of the screen to the edge
+//! column.
 
 use std::path::{Path, PathBuf};
 
@@ -401,6 +411,12 @@ vec2 ww_local(vec2 duv) {
     return (duv * u_desktop_size - u_output_origin) / max(u_output_size, vec2(1.0));
 }
 
+// Desktop uv -> picture-space uv: 0..1 over this output's image on the per-output
+// plane, over the desktop picture on the desktop plane.
+vec2 ww_picture(vec2 duv) {
+    return mix(ww_local(duv), duv, u_plane);
+}
+
 vec4 ww_pick(sampler2D tex, vec2 rect_uv, vec2 rect_size, vec2 duv) {
     vec2 uv = mix(ww_local(duv), duv, u_plane);
     vec2 c = clamp(uv, 0.0, 1.0);
@@ -414,6 +430,23 @@ vec4 ww_from(vec2 duv) {
 
 vec4 ww_to(vec2 duv) {
     return ww_pick(u_to, u_to_uv, u_to_size, duv);
+}
+
+// Picture-space uv -> the desktop uv ww_from/ww_to expect.
+vec2 ww_desktop_of(vec2 puv) {
+    return mix(
+        (u_output_origin + puv * u_output_size) / max(u_desktop_size, vec2(1.0)),
+        puv,
+        u_plane
+    );
+}
+
+vec4 ww_from_p(vec2 puv) {
+    return ww_from(ww_desktop_of(puv));
+}
+
+vec4 ww_to_p(vec2 puv) {
+    return ww_to(ww_desktop_of(puv));
 }
 
 // 0 at the effect origin, 1 at the farthest desktop corner.
@@ -498,6 +531,10 @@ vec2 ww_local(vec2 duv) {
     return (duv * u_desktop_size - u_output_origin) / max(u_output_size, vec2(1.0));
 }
 
+vec2 ww_picture(vec2 duv) {
+    return mix(ww_local(duv), duv, u_plane);
+}
+
 vec4 ww_pick(sampler2D tex, vec2 rect_uv, vec2 rect_size, vec2 duv) {
     vec2 uv = mix(ww_local(duv), duv, u_plane);
     vec2 c = clamp(uv, 0.0, 1.0);
@@ -511,6 +548,22 @@ vec4 ww_from(vec2 duv) {
 
 vec4 ww_to(vec2 duv) {
     return ww_pick(u_to, u_to_uv, u_to_size, duv);
+}
+
+vec2 ww_desktop_of(vec2 puv) {
+    return mix(
+        (u_output_origin + puv * u_output_size) / max(u_desktop_size, vec2(1.0)),
+        puv,
+        u_plane
+    );
+}
+
+vec4 ww_from_p(vec2 puv) {
+    return ww_from(ww_desktop_of(puv));
+}
+
+vec4 ww_to_p(vec2 puv) {
+    return ww_to(ww_desktop_of(puv));
 }
 
 float ww_dist(vec2 duv) {
@@ -789,12 +842,16 @@ pub fn blend_rows(
                     mix(a, b, m)
                 }
                 Builtin::Slide => {
-                    // The old image slides out to the left, the new one follows it in —
-                    // one plane, so the seam between them travels across the desktop.
-                    if px + p * dw < dw {
-                        at(from, src_w, src_h, canvas, (duv.0 + p, duv.1))
+                    // The old image slides out to the left, the new one follows it in, as
+                    // one strip. `source_uv` is picture space, so a shift of 1.0 is one
+                    // panel width per-output and the whole desktop for a spanning
+                    // picture — shifting the desktop uv instead would run the picture
+                    // past the end of its own crop and clamp a whole panel to the edge.
+                    let (su, sv) = canvas.source_uv(duv);
+                    if su + p < 1.0 {
+                        imageutil::sample(from, src_w, src_h, su + p, sv)
                     } else {
-                        at(to, src_w, src_h, canvas, (duv.0 - (1.0 - p), duv.1))
+                        imageutil::sample(to, src_w, src_h, su - (1.0 - p), sv)
                     }
                 }
                 Builtin::Circle => {
@@ -1279,6 +1336,63 @@ mod tests {
                 &from_small[i..i + 4],
                 "per-output indexing wrong at byte {i}"
             );
+        }
+    }
+
+    /// The slide must scroll the picture the plane handed it, not a fraction of the
+    /// desktop. Shifting desktop uv on a 300 px panel inside a 900 px desktop moved the
+    /// picture 450 px, so most of the panel sampled past its own crop and clamped to the
+    /// edge column — the smeared band this pins down.
+    #[test]
+    fn per_output_slide_scrolls_one_panel_width() {
+        let (ow, oh) = (300usize, 100usize);
+        let ramp = |tint: u8| -> Vec<u8> {
+            let mut img = Vec::with_capacity(ow * oh * 4);
+            for y in 0..oh {
+                for x in 0..ow {
+                    let u = (x * 255 / (ow - 1)) as u8;
+                    let v = (y * 255 / (oh - 1)) as u8;
+                    img.extend_from_slice(&[u, v, tint, 255]);
+                }
+            }
+            img
+        };
+        let (from, to) = (ramp(20), ramp(240));
+        let canvas = Canvas {
+            origin: (600.0, 0.0),
+            size: (ow as f32, oh as f32),
+            desktop: (900.0, 100.0),
+            scale: 1.0,
+            plane: Plane::PerOutput,
+            origin_px: (450.0, 50.0),
+        };
+
+        let p = 0.5f32;
+        let mut out = vec![0u8; ow * oh * 4];
+        blend_rows(
+            Builtin::Slide, &canvas, p, &from, &to, ow, oh, ow, oh, 0, oh, &mut out, Order::Rgba,
+        );
+
+        // The seam sits at local x = 1 - p: left of it the old picture's right half
+        // scrolls at 1:1 (output x shows source x + p*ow), right of it the new picture's
+        // left half comes in the same way.
+        let shift = (p * ow as f32) as usize;
+        let seam = ow - shift;
+        for y in 0..oh {
+            for x in 0..ow {
+                let (src, sx) = if x < seam { (&from, x + shift) } else { (&to, x - seam) };
+                let di = (y * ow + x) * 4;
+                let si = (y * ow + sx) * 4;
+                for c in 0..3 {
+                    let d = out[di + c].abs_diff(src[si + c]);
+                    assert!(
+                        d <= 2,
+                        "slide at {x},{y} channel {c}: {} is not the scroll of {} ({d} off)",
+                        out[di + c],
+                        src[si + c]
+                    );
+                }
+            }
         }
     }
 
