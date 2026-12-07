@@ -426,6 +426,102 @@ float ww_hash(vec2 p) {
 }
 "#;
 
+/// Vertex shader for the Vulkan backend: one fullscreen triangle, no vertex buffer,
+/// and the same desktop-space `v_uv` as the GL path. Vulkan's clip space has y down,
+/// which matches our uv, so nothing is flipped here.
+pub const VERTEX_SHADER_VK: &str = r#"#version 310 es
+precision highp float;
+
+layout(push_constant) uniform Push {
+    float u_progress;
+    float u_time;
+    vec2 u_resolution;
+    vec2 u_from_uv;
+    vec2 u_from_size;
+    vec2 u_to_uv;
+    vec2 u_to_size;
+    vec2 u_output_origin;
+    vec2 u_output_size;
+    vec2 u_desktop_size;
+    vec2 u_origin;
+    float u_radius;
+    float u_plane;
+};
+
+layout(location = 0) out vec2 v_uv;
+
+void main() {
+    // A single oversized triangle: uv is 0..1 across the visible screen and 0..2 at
+    // the two off-screen vertices.
+    vec2 uv = vec2(float((gl_VertexIndex << 1) & 2), float(gl_VertexIndex & 2));
+    v_uv = (u_output_origin + uv * u_output_size) / max(u_desktop_size, vec2(1.0));
+    gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);
+}
+"#;
+
+/// The same contract as [`SHADER_PREAMBLE`], in the dialect Vulkan needs: the uniform
+/// values arrive as an anonymous push-constant block (so the names match), the
+/// samplers carry explicit bindings, and the output is a declared `out` variable.
+///
+/// Preset bodies are written once and compiled against both preambles; the only
+/// rewrite applied is `gl_FragColor` -> `ww_out` and `texture2D` -> `texture`.
+pub const SHADER_PREAMBLE_VK: &str = r#"#version 310 es
+precision highp float;
+
+layout(location = 0) in vec2 v_uv;
+layout(location = 0) out vec4 ww_out;
+
+layout(set = 0, binding = 0) uniform sampler2D u_from;
+layout(set = 0, binding = 1) uniform sampler2D u_to;
+
+layout(push_constant) uniform Push {
+    float u_progress;
+    float u_time;
+    vec2 u_resolution;
+    vec2 u_from_uv;
+    vec2 u_from_size;
+    vec2 u_to_uv;
+    vec2 u_to_size;
+    vec2 u_output_origin;
+    vec2 u_output_size;
+    vec2 u_desktop_size;
+    vec2 u_origin;
+    float u_radius;
+    float u_plane;
+};
+
+vec2 ww_px(vec2 duv) {
+    return duv * u_desktop_size;
+}
+
+vec2 ww_local(vec2 duv) {
+    return (duv * u_desktop_size - u_output_origin) / max(u_output_size, vec2(1.0));
+}
+
+vec4 ww_pick(sampler2D tex, vec2 rect_uv, vec2 rect_size, vec2 duv) {
+    vec2 uv = mix(ww_local(duv), duv, u_plane);
+    vec2 c = clamp(uv, 0.0, 1.0);
+    // Unlike GL, textures are uploaded top-down here, so v is not mirrored.
+    return texture(tex, rect_uv + c * rect_size);
+}
+
+vec4 ww_from(vec2 duv) {
+    return ww_pick(u_from, u_from_uv, u_from_size, duv);
+}
+
+vec4 ww_to(vec2 duv) {
+    return ww_pick(u_to, u_to_uv, u_to_size, duv);
+}
+
+float ww_dist(vec2 duv) {
+    return length(ww_px(duv) - u_origin) / max(u_radius, 1.0);
+}
+
+float ww_hash(vec2 p) {
+    return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);
+}
+"#;
+
 /// Where user shaders live: `$WELP_SHADERS`, else `$XDG_CONFIG_HOME/welp/shaders`,
 /// else `~/.config/welp/shaders`.
 pub fn shader_dir() -> Option<PathBuf> {
@@ -508,6 +604,14 @@ impl ShaderLibrary {
             return Err(format!("shader {} is empty", path.display()));
         }
         Ok(format!("{SHADER_PREAMBLE}{body}"))
+    }
+
+    /// Full fragment source for the Vulkan backend (see [`SHADER_PREAMBLE_VK`]).
+    pub fn fragment_source_vk(&self, name: &str) -> Result<String, String> {
+        let gl = self.fragment_source(name)?;
+        let body = gl.strip_prefix(SHADER_PREAMBLE).unwrap_or(&gl);
+        let body = body.replace("gl_FragColor", "ww_out").replace("texture2D", "texture");
+        Ok(format!("{SHADER_PREAMBLE_VK}{body}"))
     }
 }
 
