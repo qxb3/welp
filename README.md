@@ -153,11 +153,11 @@ with a clear message, while the eight built-ins work identically.
 
 `--backend auto` (default) tries GL and falls back to CPU with a warning; Vulkan is
 opt-in with `--backend vulkan`. `welp status` reports which one is live and the
-renderer string (e.g. `Vulkan / AMD Radeon RX 6600 XT (RADV NAVI23)`).
-
-The two GPU backends draw the same thing: one fullscreen triangle, the two wallpapers
-as combined image samplers, and the transition's scalars in a 88-byte push-constant
-block (only 88 bytes, inside the guaranteed 128). Vulkan compiles the GLSL at
+renderer string (e.g. `Vulkan / AMD Radeon RX 6600 XT (RADV NAVI23)`).The two GPU backends draw the same thing: one fullscreen triangle, the two wallpapers
+as combined image samplers, and the transition's scalars in an 88-byte block. On
+Vulkan that block lives in host-visible memory and the command buffer reads it
+through a dynamic offset, so a frame writes 88 bytes and submits a command buffer that
+was recorded once. Vulkan compiles the GLSL at
 runtime with `shaderc`, so a custom `.frag` written for the GL backend works there
 too; the source is adapted (`gl_FragColor` → `out vec4`, `texture2D` → `texture`) and
 an incompatible shader is rejected at `set` time with the compiler's message instead
@@ -230,20 +230,28 @@ Measured on 2560x1440 (12-core Ryzen, 60 Hz headless sway for per-frame cost, a 
 
 | | `cpu` | `gl` | `vulkan` |
 |---|---|---|---|
-| CPU spent per 1440p frame | 99 ms (≈7 cores busy) | 0.16 ms | 0.18 ms |
+| CPU spent per 1440p frame | 99 ms (≈7 cores busy) | 67 µs | 79 µs |
 | 5 s transition on 144 Hz | 48-71 ms/frame | 722 frames, median 6.94 ms, p99 7.11 ms | 725 frames, median 6.94 ms, p99 7.13 ms |
 | 5 s transition on 60 Hz | 16-17 ms/frame (capped) | 303 frames, median 16.66 ms, p99 16.81 ms | 303 frames, median 16.67 ms, p99 16.83 ms |
 | `set` round-trip, already used | 25 ms | 8 ms | 8 ms |
 | `set` round-trip, new transition | 25 ms | 9-35 ms | 76-86 ms |
 
-The GPU backends are ahead in wall time because they spend 0.2 ms of CPU on a frame,
-not because they beat the CPU one on single-core work: the software path needs 99 ms
-of CPU per 1440p frame, which it splits across cores to land at 16-17 ms when the
-compositor is at 60 Hz, and cannot at 144 Hz for the resampling presets (slide, zoom,
-ripple keep 48-71 ms). Both GPU backends sit exactly on the refresh rate of every
-output with a p99 under one frame, and Vulkan's extra 0.02 ms per frame is the
-explicit command recording, descriptor updates and fence handling GL hides in
-the driver.
+The GPU backends are ahead in wall time because they spend ~70-80 µs of CPU on a
+frame, not because they beat the CPU one on single-core work: the software path needs
+99 ms of CPU per 1440p frame, which it splits across cores to land at 16-17 ms when
+the compositor is at 60 Hz, and cannot at 144 Hz for the resampling presets (slide,
+zoom, ripple keep 48-71 ms). Both GPU backends sit exactly on the refresh rate of
+every output with a p99 under one frame.
+
+Vulkan cost what it costs deliberately: the first version spent 146 µs/frame against
+GL's 114, because it re-recorded a command buffer, rewrote descriptors and hashed the
+shader source every frame. Recording stopped being per-frame work (cached command
+buffers + a parameter block read through a dynamic offset), descriptor writes only
+happen when the wallpaper pair changes, the pipeline is cached per shader, and
+viewport/scissor are baked into the pipeline. That is 146 → 79 µs; GL's 67 µs is the
+floor here, and the remaining 12 µs is RADV's submit+present against EGL's leaner
+swap path. A single fullscreen quad has nothing else left to win: the GPU work is
+byte-for-byte the same shader on both backends.
 
 How these numbers were produced: `WELP_FRAME_LOG` for pacing, `/proc/<pid>/stat`
 (utime+stime) for CPU per frame, and `welp set` wall time for latency. The same
@@ -280,8 +288,10 @@ and for checking that what you see is what the renderer produced. It costs one
 readback per step and nothing at all when unset.
 
 `WELP_FRAME_LOG=<file>` appends one line per painted frame (`output`, monotonic
-nanoseconds, eased progress). Diffing timestamps is how the pacing numbers above were
-measured; it is also the quickest way to check for jank on a new compositor.
+nanoseconds, eased progress, microseconds spent inside the backend's paint call).
+Diffing the timestamps is how the pacing numbers above were measured, and the last
+column is how the per-frame backend cost was; it is also the quickest way to check for
+jank on a new compositor.
 
 `--verbose` logs output creation, configuration changes, layout recomputation and the
 IPC socket path.
