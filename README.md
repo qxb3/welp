@@ -67,6 +67,19 @@ sudo install -Dm644 contrib/welp.1 /usr/local/share/man/man1/welp.1
 Installing `contrib/welp.1` gives you `man welp`; it covers the commands, options,
 planes, origins, transitions and easings.
 
+### Released tarballs
+
+Every tagged release carries four, named `welp-<version>-linux-x86_64.tar.gz`,
+`...-aarch64.tar.gz`, `...-x86_64-musl.tar.gz` and `...-aarch64-musl.tar.gz`. Each unpacks
+to a `/usr`-shaped tree: `bin/welp`, `share/man/man1/welp.1`, `share/systemd/user/`.
+
+The plain tarballs are glibc builds. The `-musl` ones are dynamically linked against
+musl, so they are for Alpine and other musl distros, and want `wayland`, `libffi` and
+`libstdc++` from the distro. All four compile shaderc in, so none of them need the
+`shaderc` or `glslang` libraries at runtime.
+
+On Arch, `welp` is in the AUR (`yay -S welp`) and builds against the distro's `shaderc`.
+
 ## Quick start
 
 ```sh
