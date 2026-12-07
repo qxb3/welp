@@ -229,9 +229,11 @@ cargo clippy --all-targets
 ```
 
 The eight presets exist twice — GLSL in `shaders/` and scalar code in
-`src/transition.rs` — and tests assert the two produce the same picture at the
-endpoints, so a change to one is expected to come with the matching change to the
-other. `tests/fixtures/` holds captured compositor layouts for the layout parser.
+`src/transition.rs` — so a change to one is expected to come with the matching change to
+the other. The tests pin the CPU reference (`endpoints_are_exact_for_every_preset`,
+`stitched_outputs_match_a_single_desktop_render`), compile every built-in for both GPU
+backends, and check that the parameter block matches the shader source. Layout parsing
+is tested against the captured compositor output in `tests/fixtures/`.
 
 ## License
 
