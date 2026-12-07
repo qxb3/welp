@@ -19,7 +19,9 @@ multi-monitor animation sync.
 ## Requirements
 
 - Wayland compositor with `zwlr_layer_shell_v1` (sway, Hyprland, river, niri, …)
-- For the GPU backend: EGL + OpenGL ES 2 (`libEGL.so.1`, `libGLESv2.so.2`)
+- For the GL backend: EGL + OpenGL ES 2 (`libEGL.so.1`, `libGLESv2.so.2`)
+- For the Vulkan backend: `libvulkan.so.1` plus `libshaderc` (loaded from the build
+  host; both are pulled in through the `ash` and `shaderc` crates)
 - For the CPU backend: just `wl_shm`
 
 ## Build
@@ -49,7 +51,7 @@ welp ping                    is the daemon alive?
 welp stop                    shut the daemon down
 ```
 
-Daemon options: `-b/--backend auto|gl|cpu`, `-t/--transition`, `-d/--duration <ms>`,
+Daemon options: `-b/--backend auto|gl|vulkan|cpu`, `-t/--transition`, `-d/--duration <ms>`,
 `-e/--easing`, `-p/--plane per-output|desktop`, `-g/--origin <WHERE>`,
 `-w/--wallpaper <IMAGE>`, `-v/--verbose`.
 
@@ -141,15 +143,25 @@ with a clear message, while the eight built-ins work identically.
 
 ## Backends
 
-| | `gl` | `cpu` |
-|---|---|---|
-| API | EGL + GLES2 | `wl_shm` + threads |
-| Custom shaders | yes | no |
-| Transitions | all + custom | 8 built-ins |
-| Best for | normal desktops | no-GPU setups, fallback |
+| | `gl` | `vulkan` | `cpu` |
+|---|---|---|---|
+| API | EGL + GLES2 | Vulkan 1.1 (ash) | `wl_shm` + threads |
+| Shaders | GLSL ES 1.00 | GLSL ES 1.00, compiled to SPIR-V | none |
+| Custom shaders | yes | yes, if they compile as SPIR-V | no |
+| Transitions | all + custom | all + custom | 8 built-ins |
+| Best for | normal desktops | Vulkan-only setups | no-GPU setups, fallback |
 
-`--backend auto` (default) tries GL and falls back to CPU with a warning. `welp
-status` reports which one is live and the renderer string.
+`--backend auto` (default) tries GL and falls back to CPU with a warning; Vulkan is
+opt-in with `--backend vulkan`. `welp status` reports which one is live and the
+renderer string (e.g. `Vulkan / AMD Radeon RX 6600 XT (RADV NAVI23)`).
+
+The two GPU backends draw the same thing: one fullscreen triangle, the two wallpapers
+as combined image samplers, and the transition's scalars in a 88-byte push-constant
+block (only 88 bytes, inside the guaranteed 128). Vulkan compiles the GLSL at
+runtime with `shaderc`, so a custom `.frag` written for the GL backend works there
+too; the source is adapted (`gl_FragColor` → `out vec4`, `texture2D` → `texture`) and
+an incompatible shader is rejected at `set` time with the compiler's message instead
+of showing a black screen.
 
 ## Multi-monitor: one desktop, not N screens
 
@@ -213,15 +225,31 @@ keeps each screen looking like a normal single-monitor wallpaper.
 
 ## Performance notes
 
-Measured on a 2560x1440 output (12-core Ryzen, software backend) and on a real
-2560x1440 @144 Hz + 1920x1080 @60 Hz hybrid-GPU setup (GL backend):
+Measured on 2560x1440 (12-core Ryzen, 60 Hz headless sway for per-frame cost, a real
+2560x1440 @144 Hz + 1920x1080 @60 Hz Hyprland setup for pacing):
 
-| | before | after |
-|---|---|---|
-| `cpu` fade / wipe / circle / dissolve / blinds @1440p | 56-109 ms/frame | 16-17 ms/frame, i.e. refresh-limited at 60 Hz |
-| `cpu` slide / zoom / ripple @1440p | 71-105 ms/frame | 48-71 ms/frame |
-| `gl` transition pacing (144 Hz screen) | - | 722 frames / 5 s, median 6.9 ms, p99 7.3 ms |
-| `gl` transition pacing (60 Hz screen) | - | 302 frames / 5 s, median 16.7 ms |
+| | `cpu` | `gl` | `vulkan` |
+|---|---|---|---|
+| CPU spent per 1440p frame | 99 ms (≈7 cores busy) | 0.16 ms | 0.18 ms |
+| 5 s transition on 144 Hz | 48-71 ms/frame | 722 frames, median 6.94 ms, p99 7.11 ms | 725 frames, median 6.94 ms, p99 7.13 ms |
+| 5 s transition on 60 Hz | 16-17 ms/frame (capped) | 303 frames, median 16.66 ms, p99 16.81 ms | 303 frames, median 16.67 ms, p99 16.83 ms |
+| `set` round-trip, already used | 25 ms | 8 ms | 8 ms |
+| `set` round-trip, new transition | 25 ms | 9-35 ms | 76-86 ms |
+
+The GPU backends are ahead in wall time because they spend 0.2 ms of CPU on a frame,
+not because they beat the CPU one on single-core work: the software path needs 99 ms
+of CPU per 1440p frame, which it splits across cores to land at 16-17 ms when the
+compositor is at 60 Hz, and cannot at 144 Hz for the resampling presets (slide, zoom,
+ripple keep 48-71 ms). Both GPU backends sit exactly on the refresh rate of every
+output with a p99 under one frame, and Vulkan's extra 0.02 ms per frame is the
+explicit command recording, descriptor updates and fence handling GL hides in
+the driver.
+
+How these numbers were produced: `WELP_FRAME_LOG` for pacing, `/proc/<pid>/stat`
+(utime+stime) for CPU per frame, and `welp set` wall time for latency. The same
+frames were compared pixel-for-pixel across backends (`WELP_DUMP_FRAMES`): GL and
+Vulkan agree to ~0.02 % mean error at the endpoints, and the mid-transition difference
+is one frame of progress on a feathered edge.
 
 - Images are decoded once and uploaded once; textures and compiled shader programs
   are cached (custom shaders cache by source hash, which is what makes hot reload
@@ -260,9 +288,13 @@ IPC socket path.
 
 ## Limitations
 
-- No Vulkan backend. Custom shaders are GLSL/GLES2, and a Vulkan path would need
-  runtime SPIR-V compilation, which is far heavier than the whole daemon.
 - Wayland only; X11 is not supported.
+- The Vulkan backend compiles a shader the first time it is used: the first `set`
+  with a new transition costs ~80 ms (shaderc + pipeline creation), later ones ~8 ms.
+  Both shader modules and pipelines are cached, so switching back is free.
+- Custom shaders written against GLES2-only builtins (`gl_FragData`, `textureCube`,
+  …) can compile for GL and not for Vulkan; the Vulkan backend reports the compiler
+  error instead of drawing nothing.
 - The wallpaper is not persisted: after a restart, pass `--wallpaper` or use the
   systemd unit below.
 - No video/GIF wallpapers, no fit modes other than cover.
