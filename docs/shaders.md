@@ -73,6 +73,8 @@ and the new one follows it in, as one strip crossing the desktop.
 
 ## Examples
 
+Three small pieces to start with, then two complete effects written in full.
+
 A crossfade:
 
 ```glsl
@@ -102,6 +104,138 @@ void main() {
     gl_FragColor = mix(ww_from(v_uv), ww_to(v_uv), m);
 }
 ```
+
+### liquid-merge — displacing the picture
+
+A viscous front pours the new picture in and pushes the old one out. Both layers are
+sampled ahead of themselves near the crest, so the old picture compresses into the front
+while the new one slips in behind it, and every distortion is multiplied by
+`sin(u_progress * PI)` so progress 0 and 1 come out exact. Save as
+`$XDG_CONFIG_HOME/welp/shaders/liquid-merge.frag` and run
+`welp set next.png --transition liquid-merge --duration 1200`.
+
+```glsl
+// Gaussian falloff in picture units (1.0 = one panel width on a two-panel desktop).
+float band(float d, float w) {
+    return exp(-(d * d) / (2.0 * w * w));
+}
+
+void main() {
+    vec2 puv = ww_picture(v_uv);
+    float p = ww_sweep(u_progress);
+
+    // Every distortion fades out at both ends, so progress 0 and 1 are clean frames.
+    float amp = sin(u_progress * 3.14159265);
+
+    // A meniscus, not a line: a broad bulge that leads in the middle of the desk, plus
+    // two sines of different periods, slow in u_time so the front keeps moving even when
+    // the sweep is nearly still.
+    float wob = 0.024 * sin(puv.y * 3.14159265)
+              + 0.018 * sin(puv.y * 5.0 + u_time * 1.3)
+              + 0.009 * sin(puv.y * 11.0 - u_time * 2.1 + 1.7);
+
+    // The front starts and ends off-picture so it never pops in at either end.
+    float front = mix(-0.10, 1.10, p) + wob * amp;
+    float d = puv.x - front;
+
+    // Fluid drag: each layer samples ahead of itself near the crest, which pulls its
+    // content towards the front. The old picture is dragged harder, so it compresses
+    // visibly while the new one slips in behind it.
+    float g = band(d, 0.030);
+    vec2 q = puv;
+    q.y += 0.010 * sin(puv.x * 7.0 - u_time * 1.6) * band(d, 0.045) * amp;
+    vec4 a = ww_from_p(q + vec2(0.085 * g * amp, 0.0));
+    vec4 b = ww_to_p(q - vec2(0.045 * g * amp, 0.0));
+
+    // Crisp boundary: ~8 px of feather on a 1920 px desktop, carried by the wobble.
+    float m = 1.0 - smoothstep(-0.004, 0.004, d);
+    vec4 col = mix(a, b, m);
+
+    // Wet rim: compress the old side darker just behind the crest, light the crest
+    // itself, and cool the first few pixels of the new surface. A fainter echo follows
+    // one step behind.
+    col.rgb *= 1.0 - 0.28 * band(d, 0.012) * amp * (1.0 - m);
+    col.rgb += 0.16 * band(d, 0.004) * amp;
+    col.rgb = mix(col.rgb, col.rgb * vec3(0.92, 1.00, 1.14), band(d, 0.012) * amp);
+    col.rgb *= 1.0 - 0.08 * band(d + 0.075, 0.020) * amp;
+
+    gl_FragColor = vec4(col.rgb, 1.0);
+}
+```
+
+### page-turn — a crease that travels
+
+The old picture behaves like a sheet of paper: its right edge lifts, the crease travels
+left across the desktop, and the new picture is already lying underneath. Behind the
+crease is the back of the turned sheet — the old picture mirrored about the fold and
+foreshortened, dark in the crease and lit at its free edge — and the crease is a cylinder
+rather than a straight line, so it is widest across the middle of the desk and tapers at
+the top and bottom. A contact shadow runs ahead of it on the new picture and a softer one
+behind it on the old. Save as `$XDG_CONFIG_HOME/welp/shaders/page-turn.frag`.
+
+```glsl
+// Soft falloff, measured in picture units (1.0 = one panel width on a two-panel desk).
+float band(float d, float w) {
+    return exp(-(d * d) / (2.0 * w * w));
+}
+
+void main() {
+    vec2 puv = ww_picture(v_uv);
+    float p = ww_sweep(u_progress);
+
+    // Ends off-picture at both ends so the crease never pops in.
+    float crease = mix(1.15, -0.15, p);
+    // A real sheet is never square: a slight skew across the desk and a slow drift keep
+    // the edge from looking machine-cut.
+    crease += 0.008 * (0.5 - puv.y) + 0.003 * sin(u_time * 0.9);
+
+    // The curl is narrow at both ends and widest mid-turn, and it is a cylinder rather
+    // than a flat strip: widest across the middle of the desk, tapering towards the top
+    // and bottom edges.
+    float amp = sin(u_progress * 3.14159265);
+    float curve = 0.72 + 0.28 * sin(puv.y * 3.14159265);
+    float fold = 0.115 * amp * curve;
+
+    // a > 0 where the sheet still covers the desk, a < 0 where it has left.
+    float a = crease - puv.x;
+    vec4 col;
+
+    if (a < 0.0) {
+        // Revealed: the new picture, with the sheet's contact shadow running ahead of
+        // the crease and a darker line right where the edge meets the surface.
+        float x = puv.x - crease;
+        col = ww_to_p(puv);
+        col.rgb *= 1.0 - 0.42 * band(x, 0.060) * amp;
+        col.rgb *= 1.0 - 0.30 * band(x, 0.008) * amp;
+    } else if (a < fold) {
+        // The back of the sheet. Foreshortened: the old picture is mirrored about the
+        // crease and pulled in, so the strip reads as a surface tilted away rather than
+        // a flat stripe.
+        vec2 back = vec2(crease + (crease - puv.x) * 2.4, puv.y);
+        col = ww_from_p(back);
+        float lift = smoothstep(0.0, 1.0, a / max(fold, 0.0001));
+        // Light comes from the upper left, so the sheet is ever so slightly brighter
+        // towards the top of the desk.
+        float sheen = 0.94 + 0.06 * sin(puv.y * 3.14159265 + 1.2);
+        col.rgb *= mix(0.46, 1.02, lift) * sheen;
+        // The free edge catches the light; it is the only hard highlight in the effect.
+        float edge = 0.85 + 0.15 * sin(puv.y * 3.14159265);
+        col.rgb += vec3(0.94, 0.97, 1.00) * band(a - fold, 0.007) * 0.34 * amp * edge;
+        col.rgb = mix(col.rgb, col.rgb * vec3(0.98, 1.00, 1.05), band(a - fold, 0.014) * amp);
+        // Paper has thickness: a hairline where the back meets the desk at the crease.
+        col.rgb += 0.10 * band(a, 0.004) * amp;
+    } else {
+        // Still flat: the old picture, darkening where the sheet hangs over it.
+        col = ww_from_p(puv);
+        col.rgb *= 1.0 - 0.26 * band(a - fold, 0.050) * amp;
+    }
+
+    gl_FragColor = vec4(col.rgb, 1.0);
+}
+```
+
+Both are one pass and about a dozen texture fetches per pixel. They are worth reading
+next to `shaders/slide.frag`: slide moves a crop, these move the *content* inside it.
 
 ## Conventions the built-ins follow
 
