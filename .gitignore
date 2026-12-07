@@ -1,3 +1,4 @@
 /target
 continue.sh
 *.log
+.freebuff/
