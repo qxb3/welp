@@ -1,0 +1,33 @@
+[package]
+name = "welp"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "A fast, lightweight Wayland wallpaper daemon with shader transitions and multi-monitor sync"
+license = "MIT"
+repository = "https://github.com/example/welp"
+readme = "README.md"
+
+[dependencies]
+# Wayland. The system-lib backend is required so we can hand raw pointers to EGL.
+wayland-client = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wayland-egl = "0.32"
+khronos-egl = { version = "6", features = ["dynamic"] }
+glow = "0.16"
+libc = "0.2"
+# Only used to read monitor layouts out of compositor JSON (`hyprctl -j`, `swaymsg -r`).
+serde_json = "1"
+
+# CPU backend is float32-free on purpose; image decoding only happens once per wallpaper.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[profile.dev]
+opt-level = 1
