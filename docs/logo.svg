@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="welp">
+  <title>welp</title>
+  <rect x="6" y="10" width="52" height="36" rx="7" fill="none" stroke="#1f2328" stroke-width="4"/>
+  <path d="M31 10 H51 A7 7 0 0 1 58 17 V39 A7 7 0 0 1 51 46 H22 Z" fill="#6e7781"/>
+  <path d="M22 56 H42" stroke="#1f2328" stroke-width="4" stroke-linecap="round"/>
+</svg>
