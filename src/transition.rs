@@ -432,7 +432,7 @@ float ww_hash(vec2 p) {
 pub const VERTEX_SHADER_VK: &str = r#"#version 310 es
 precision highp float;
 
-layout(push_constant) uniform Push {
+layout(set = 0, binding = 2) uniform Params {
     float u_progress;
     float u_time;
     vec2 u_resolution;
@@ -474,7 +474,7 @@ layout(location = 0) out vec4 ww_out;
 layout(set = 0, binding = 0) uniform sampler2D u_from;
 layout(set = 0, binding = 1) uniform sampler2D u_to;
 
-layout(push_constant) uniform Push {
+layout(set = 0, binding = 2) uniform Params {
     float u_progress;
     float u_time;
     vec2 u_resolution;

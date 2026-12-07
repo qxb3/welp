@@ -23,9 +23,9 @@ use crate::transition::{self, Canvas, Plane, ShaderLibrary};
 
 const FRAMES_IN_FLIGHT: usize = 2;
 
-/// Bytes of the push-constant block; must match the layout in
+/// Bytes of the parameter block; must match the layout in
 /// [`transition::SHADER_PREAMBLE_VK`] and [`Push`].
-const PUSH_SIZE: u32 = 88;
+const PARAM_SIZE: u32 = 88;
 
 fn main_cstr() -> &'static CStr {
     // SAFETY: no interior NUL.
@@ -48,8 +48,6 @@ struct Texture {
 }
 
 struct Frame {
-    cmd: vk::CommandBuffer,
-    desc: vk::DescriptorSet,
     image_available: vk::Semaphore,
     render_finished: vk::Semaphore,
     fence: vk::Fence,
@@ -67,8 +65,24 @@ struct Window {
     /// Compiled pipelines keyed by shader source hash, so switching back to a
     /// transition you already used is free.
     pipelines: HashMap<u64, vk::Pipeline>,
+    /// Recorded command buffers, keyed by (program, swapchain image). Recording is
+    /// what costs driver time, so a frame that only changes progress records nothing.
+    cmds: HashMap<(u64, u32), vk::CommandBuffer>,
+    desc: vk::DescriptorSet,
+    /// Host-visible block holding one `Push` per swapchain image, read through a
+    /// dynamic offset so the command buffer stays static.
+    ubo: vk::Buffer,
+    ubo_mem: vk::DeviceMemory,
+    ubo_ptr: *mut u8,
+    ubo_stride: u64,
     frames: Vec<Frame>,
     cursor: usize,
+    /// Texture views currently written into the descriptor set, so the set is only
+    /// rewritten when the wallpaper pair actually changes.
+    bound: Option<(vk::ImageView, vk::ImageView)>,
+    /// Transition name currently compiled, so the per-frame path never rebuilds the
+    /// shader source unless the transition changed.
+    program: Option<(String, u64)>,
 }
 
 pub struct VkPainter {
@@ -85,6 +99,8 @@ pub struct VkPainter {
     desc_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     sampler: vk::Sampler,
+    /// Alignment-corrected stride between parameter slots (`min_uniform_buffer_offset_alignment`).
+    param_stride: u64,
     vertex_module: vk::ShaderModule,
     shaders: ShaderLibrary,
     /// Fragment modules keyed by source hash; kept for the life of the painter.
@@ -237,6 +253,11 @@ impl VkPainter {
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(2)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
         ];
         let desc_layout = device
             .create_descriptor_set_layout(
@@ -245,23 +266,22 @@ impl VkPainter {
             )
             .map_err(|e| format!("vkCreateDescriptorSetLayout: {e}"))?;
 
-        let push_range = [vk::PushConstantRange::default()
-            .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
-            .offset(0)
-            .size(PUSH_SIZE)];
         let set_layouts = [desc_layout];
         let pipeline_layout = device
             .create_pipeline_layout(
-                &vk::PipelineLayoutCreateInfo::default()
-                    .set_layouts(&set_layouts)
-                    .push_constant_ranges(&push_range),
+                &vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts),
                 None,
             )
             .map_err(|e| format!("vkCreatePipelineLayout: {e}"))?;
 
-        let pool_sizes = [vk::DescriptorPoolSize::default()
-            .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .descriptor_count(64)];
+        let pool_sizes = [
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(64),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
+                .descriptor_count(32),
+        ];
         let desc_pool = device
             .create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
@@ -294,6 +314,12 @@ impl VkPainter {
             .map_err(|e| format!("vkCreateShaderModule(vertex): {e}"))?;
 
         let swapchain_loader = ash::khr::swapchain::Device::new(&instance, &device);
+        let min_align = instance
+            .get_physical_device_properties(physical)
+            .limits
+            .min_uniform_buffer_offset_alignment
+            .max(1) as u64;
+        let param_stride = (PARAM_SIZE as u64).div_ceil(min_align) * min_align;
 
         Ok(VkPainter {
             _entry: entry,
@@ -309,6 +335,7 @@ impl VkPainter {
             desc_layout,
             pipeline_layout,
             sampler,
+            param_stride,
             vertex_module,
             shaders,
             modules: HashMap::new(),
@@ -367,6 +394,13 @@ impl VkPainter {
         for (_, pipeline) in win.pipelines.drain() {
             self.device.destroy_pipeline(pipeline, None);
         }
+        let cmds: Vec<vk::CommandBuffer> = win.cmds.drain().map(|(_, c)| c).collect();
+        if !cmds.is_empty() {
+            self.device.free_command_buffers(self.cmd_pool, &cmds);
+        }
+        self.device.unmap_memory(win.ubo_mem);
+        self.device.destroy_buffer(win.ubo, None);
+        self.device.free_memory(win.ubo_mem, None);
         self.device.destroy_render_pass(win.render_pass, None);
         self.swapchain_loader.destroy_swapchain(win.swapchain, None);
         self.surface_loader.destroy_surface(win.surface, None);
@@ -555,32 +589,44 @@ impl VkPainter {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("vkCreateFramebuffer: {e}"))?;
 
-        let set_layouts = [self.desc_layout; FRAMES_IN_FLIGHT];
-        let descs = self
+        let set_layouts = [self.desc_layout];
+        let desc = self
             .device
             .allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(self.desc_pool)
                     .set_layouts(&set_layouts),
             )
-            .map_err(|e| format!("vkAllocateDescriptorSets: {e}"))?;
-        let cmds = self
+            .map_err(|e| format!("vkAllocateDescriptorSets: {e}"))?[0];
+
+        // One parameter slot per swapchain image: a frame writes 88 bytes here and
+        // submits an already-recorded command buffer.
+        let stride = self.param_stride;
+        let ubo_size = stride * images.len() as vk::DeviceSize;
+        let (ubo, ubo_mem) =
+            self.create_host_buffer(ubo_size, vk::BufferUsageFlags::UNIFORM_BUFFER)?;
+        let ubo_ptr = self
             .device
-            .allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default()
-                    .command_pool(self.cmd_pool)
-                    .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(FRAMES_IN_FLIGHT as u32),
-            )
-            .map_err(|e| format!("vkAllocateCommandBuffers: {e}"))?;
+            .map_memory(ubo_mem, 0, ubo_size, vk::MemoryMapFlags::empty())
+            .map_err(|e| format!("vkMapMemory: {e}"))? as *mut u8;
+        let buffer_info = [vk::DescriptorBufferInfo::default()
+            .buffer(ubo)
+            .offset(0)
+            .range(PARAM_SIZE as u64)];
+        self.device.update_descriptor_sets(
+            &[vk::WriteDescriptorSet::default()
+                .dst_set(desc)
+                .dst_binding(2)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
+                .buffer_info(&buffer_info)],
+            &[],
+        );
 
         let semaphore_info = vk::SemaphoreCreateInfo::default();
         let fence_info = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
         let mut frames = Vec::with_capacity(FRAMES_IN_FLIGHT);
-        for i in 0..FRAMES_IN_FLIGHT {
+        for _ in 0..FRAMES_IN_FLIGHT {
             frames.push(Frame {
-                cmd: cmds[i],
-                desc: descs[i],
                 image_available: self
                     .device
                     .create_semaphore(&semaphore_info, None)
@@ -606,8 +652,16 @@ impl VkPainter {
             render_pass,
             framebuffers,
             pipelines: HashMap::new(),
+            cmds: HashMap::new(),
+            desc,
+            ubo,
+            ubo_mem,
+            ubo_ptr,
+            ubo_stride: stride,
             frames,
             cursor: 0,
+            bound: None,
+            program: None,
         })
     }
 
@@ -782,15 +836,7 @@ impl VkPainter {
     }
 
     unsafe fn one_shot_begin(&self) -> Result<vk::CommandBuffer, String> {
-        let cmd = self
-            .device
-            .allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default()
-                    .command_pool(self.cmd_pool)
-                    .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1),
-            )
-            .map_err(|e| format!("vkAllocateCommandBuffers: {e}"))?[0];
+        let cmd = self.alloc_cmd()?;
         self.device
             .begin_command_buffer(
                 cmd,
@@ -825,14 +871,25 @@ impl VkPainter {
     }
 
     unsafe fn pipeline_for(&mut self, win: &mut Window, name: &str) -> Result<vk::Pipeline, String> {
-        let source = self.shaders.fragment_source_vk(name)?;
         use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        source.hash(&mut hasher);
-        let key = hasher.finish();
+        let key = match &win.program {
+            Some((cached, key)) if cached == name => *key,
+            _ => {
+                let source = self.shaders.fragment_source_vk(name)?;
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                source.hash(&mut hasher);
+                let key = hasher.finish();
+                win.program = Some((name.to_string(), key));
+                key
+            }
+        };
         if let Some(pipeline) = win.pipelines.get(&key) {
             return Ok(*pipeline);
         }
+        let source = match &win.program {
+            Some((cached, _)) if cached == name => self.shaders.fragment_source_vk(name)?,
+            _ => unreachable!(),
+        };
         let frag = self.module_for(&source).map_err(|e| format!("shader '{name}': {e}"))?;
 
         let stages = [
@@ -848,8 +905,18 @@ impl VkPainter {
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
         let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
             .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-        let viewport = [vk::Viewport::default()];
-        let scissor = [vk::Rect2D::default()];
+        let viewport = [vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: win.extent.width as f32,
+            height: win.extent.height as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }];
+        let scissor = [vk::Rect2D {
+            offset: vk::Offset2D::default(),
+            extent: win.extent,
+        }];
         let viewport_state = vk::PipelineViewportStateCreateInfo::default()
             .viewports(&viewport)
             .scissors(&scissor);
@@ -867,9 +934,6 @@ impl VkPainter {
             );
         let blend = [blend_attachment];
         let color_blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend);
-        let dynamic = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-        let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
-
         let info = vk::GraphicsPipelineCreateInfo::default()
             .stages(&stages)
             .vertex_input_state(&vertex_input)
@@ -878,7 +942,6 @@ impl VkPainter {
             .rasterization_state(&raster)
             .multisample_state(&multisample)
             .color_blend_state(&color_blend)
-            .dynamic_state(&dynamic_state)
             .layout(self.pipeline_layout)
             .render_pass(win.render_pass)
             .subpass(0);
@@ -955,9 +1018,8 @@ impl VkPainter {
         };
 
         let pipeline = self.pipeline_for(win, scene.transition)?;
+        let program = win.program.as_ref().map(|(_, key)| *key).unwrap_or(0);
         let frame_index = win.cursor;
-        let cmd = win.frames[frame_index].cmd;
-        let desc = win.frames[frame_index].desc;
         let fence = win.frames[frame_index].fence;
         let image_available = win.frames[frame_index].image_available;
         let render_finished = win.frames[frame_index].render_finished;
@@ -978,122 +1040,57 @@ impl VkPainter {
             Err(e) => return Err(format!("vkAcquireNextImageKHR: {e}")),
         };
 
-        let from_info = [vk::DescriptorImageInfo::default()
-            .image_view(from.view)
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-            .sampler(self.sampler)];
-        let to_info = [vk::DescriptorImageInfo::default()
-            .image_view(to.view)
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-            .sampler(self.sampler)];
-        let writes = [
-            vk::WriteDescriptorSet::default()
-                .dst_set(desc)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(&from_info),
-            vk::WriteDescriptorSet::default()
-                .dst_set(desc)
-                .dst_binding(1)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(&to_info),
-        ];
-        self.device.update_descriptor_sets(&writes, &[]);
-
-        self.device
-            .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
-            .map_err(|e| format!("vkResetCommandBuffer: {e}"))?;
-        self.device
-            .begin_command_buffer(
-                cmd,
-                &vk::CommandBufferBeginInfo::default()
-                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-            )
-            .map_err(|e| format!("vkBeginCommandBuffer: {e}"))?;
-
-        let clear = [vk::ClearValue {
-            color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] },
-        }];
-        self.device.cmd_begin_render_pass(
-            cmd,
-            &vk::RenderPassBeginInfo::default()
-                .render_pass(win.render_pass)
-                .framebuffer(win.framebuffers[image_index as usize])
-                .render_area(vk::Rect2D {
-                    offset: vk::Offset2D::default(),
-                    extent: win.extent,
-                })
-                .clear_values(&clear),
-            vk::SubpassContents::INLINE,
-        );
-        self.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
-        self.device.cmd_set_viewport(
-            cmd,
-            0,
-            &[vk::Viewport {
-                x: 0.0,
-                y: 0.0,
-                width: win.extent.width as f32,
-                height: win.extent.height as f32,
-                min_depth: 0.0,
-                max_depth: 1.0,
-            }],
-        );
-        self.device.cmd_set_scissor(
-            cmd,
-            0,
-            &[vk::Rect2D {
-                offset: vk::Offset2D::default(),
-                extent: win.extent,
-            }],
-        );
-        self.device.cmd_bind_descriptor_sets(
-            cmd,
-            vk::PipelineBindPoint::GRAPHICS,
-            self.pipeline_layout,
-            0,
-            &[desc],
-            &[],
-        );
-        let bytes = std::slice::from_raw_parts(
-            (&push as *const Push) as *const u8,
+        // The only data that changes per frame: 88 bytes into this image's slot. The
+        // command buffer is already recorded against that slot.
+        std::ptr::copy_nonoverlapping(
+            &push as *const Push as *const u8,
+            win.ubo_ptr
+                .add(image_index as usize * win.ubo_stride as usize),
             std::mem::size_of::<Push>(),
         );
-        self.device.cmd_push_constants(
-            cmd,
-            self.pipeline_layout,
-            vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
-            0,
-            bytes,
-        );
-        self.device.cmd_draw(cmd, 3, 1, 0, 0);
-        self.device.cmd_end_render_pass(cmd);
 
-        // Optional read-back for shader authors: the image is TRANSFER_SRC right now.
-        let readback = match dump {
-            Some(path) => Some(self.cmd_copy_out(cmd, win, image_index, path)?),
-            None => None,
+        // Descriptors only change when a different pair of wallpapers is set.
+        let wanted = (from.view, to.view);
+        if win.bound != Some(wanted) {
+            let from_info = [vk::DescriptorImageInfo::default()
+                .image_view(from.view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .sampler(self.sampler)];
+            let to_info = [vk::DescriptorImageInfo::default()
+                .image_view(to.view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .sampler(self.sampler)];
+            let writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(win.desc)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&from_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(win.desc)
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&to_info),
+            ];
+            self.device.update_descriptor_sets(&writes, &[]);
+            win.bound = Some(wanted);
+        }
+
+        // A dump needs its own readback copy, so it records a throwaway command
+        // buffer; the steady path reuses the one recorded for this image and program.
+        let (cmd, readback) = match dump {
+            Some(path) => {
+                let cmd = self.alloc_cmd()?;
+                let size = win.extent.width as vk::DeviceSize
+                    * win.extent.height as vk::DeviceSize
+                    * 4;
+                let (buffer, memory) =
+                    self.create_host_buffer(size, vk::BufferUsageFlags::TRANSFER_DST)?;
+                self.record_frame(cmd, win, pipeline, image_index, Some(buffer))?;
+                (cmd, Some((buffer, memory, path.to_path_buf())))
+            }
+            None => (self.cached_cmd(win, program, pipeline, image_index)?, None),
         };
-
-        self.device.cmd_pipeline_barrier(
-            cmd,
-            vk::PipelineStageFlags::TRANSFER,
-            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-            vk::DependencyFlags::empty(),
-            &[],
-            &[],
-            &[vk::ImageMemoryBarrier::default()
-                .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-                .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .image(win.images[image_index as usize])
-                .subresource_range(color_range())
-                .src_access_mask(vk::AccessFlags::TRANSFER_READ)],
-        );
-        self.device
-            .end_command_buffer(cmd)
-            .map_err(|e| format!("vkEndCommandBuffer: {e}"))?;
 
         self.device
             .reset_fences(&[fence])
@@ -1130,42 +1127,132 @@ impl VkPainter {
                 .wait_for_fences(&[fence], true, u64::MAX)
                 .map_err(|e| format!("vkWaitForFences: {e}"))?;
             self.save_readback(buffer, memory, win.extent, win.format, &path)?;
+            self.device.free_command_buffers(self.cmd_pool, &[cmd]);
         }
 
         win.cursor = (win.cursor + 1) % FRAMES_IN_FLIGHT;
         Ok(())
     }
 
-    /// Record a swapchain -> host buffer copy; returns the buffer to save once the
-    /// frame is done.
-    unsafe fn cmd_copy_out(
+    unsafe fn alloc_cmd(&self) -> Result<vk::CommandBuffer, String> {
+        let cmds = self
+            .device
+            .allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(self.cmd_pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )
+            .map_err(|e| format!("vkAllocateCommandBuffers: {e}"))?;
+        Ok(cmds[0])
+    }
+
+    /// Record one whole frame for `image_index`. Everything except the parameters is
+    /// baked in, and the parameters are read through a dynamic offset, so the result
+    /// can be submitted unchanged on later frames.
+    unsafe fn record_frame(
         &self,
         cmd: vk::CommandBuffer,
         win: &Window,
+        pipeline: vk::Pipeline,
         image_index: u32,
-        path: &Path,
-    ) -> Result<(vk::Buffer, vk::DeviceMemory, PathBuf), String> {
-        let size = win.extent.width as vk::DeviceSize * win.extent.height as vk::DeviceSize * 4;
-        let (buffer, memory) =
-            self.create_host_buffer(size, vk::BufferUsageFlags::TRANSFER_DST)?;
-        self.device.cmd_copy_image_to_buffer(
+        copy_to: Option<vk::Buffer>,
+    ) -> Result<(), String> {
+        self.device
+            .begin_command_buffer(
+                cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .map_err(|e| format!("vkBeginCommandBuffer: {e}"))?;
+
+        let clear = [vk::ClearValue {
+            color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] },
+        }];
+        self.device.cmd_begin_render_pass(
             cmd,
-            win.images[image_index as usize],
-            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-            buffer,
-            &[vk::BufferImageCopy::default()
-                .image_subresource(
-                    vk::ImageSubresourceLayers::default()
-                        .aspect_mask(vk::ImageAspectFlags::COLOR)
-                        .layer_count(1),
-                )
-                .image_extent(vk::Extent3D {
-                    width: win.extent.width,
-                    height: win.extent.height,
-                    depth: 1,
-                })],
+            &vk::RenderPassBeginInfo::default()
+                .render_pass(win.render_pass)
+                .framebuffer(win.framebuffers[image_index as usize])
+                .render_area(vk::Rect2D {
+                    offset: vk::Offset2D::default(),
+                    extent: win.extent,
+                })
+                .clear_values(&clear),
+            vk::SubpassContents::INLINE,
         );
-        Ok((buffer, memory, path.to_path_buf()))
+        self.device
+            .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+        let offset = (image_index as u64 * win.ubo_stride) as u32;
+        self.device.cmd_bind_descriptor_sets(
+            cmd,
+            vk::PipelineBindPoint::GRAPHICS,
+            self.pipeline_layout,
+            0,
+            &[win.desc],
+            &[offset],
+        );
+        self.device.cmd_draw(cmd, 3, 1, 0, 0);
+        self.device.cmd_end_render_pass(cmd);
+
+        // Debug dumps read the image back while it is still TRANSFER_SRC.
+        if let Some(buffer) = copy_to {
+            self.device.cmd_copy_image_to_buffer(
+                cmd,
+                win.images[image_index as usize],
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                buffer,
+                &[vk::BufferImageCopy::default()
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .layer_count(1),
+                    )
+                    .image_extent(vk::Extent3D {
+                        width: win.extent.width,
+                        height: win.extent.height,
+                        depth: 1,
+                    })],
+            );
+        }
+
+        self.device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(win.images[image_index as usize])
+                .subresource_range(color_range())
+                .src_access_mask(vk::AccessFlags::TRANSFER_READ)],
+        );
+        self.device
+            .end_command_buffer(cmd)
+            .map_err(|e| format!("vkEndCommandBuffer: {e}"))
+    }
+
+    /// Command buffer for this image and program, recorded once.
+    unsafe fn cached_cmd(
+        &mut self,
+        win: &mut Window,
+        program: u64,
+        pipeline: vk::Pipeline,
+        image_index: u32,
+    ) -> Result<vk::CommandBuffer, String> {
+        let key = (program, image_index);
+        if let Some(cmd) = win.cmds.get(&key) {
+            return Ok(*cmd);
+        }
+        let cmd = self.alloc_cmd()?;
+        self.record_frame(cmd, win, pipeline, image_index, None)?;
+        win.cmds.insert(key, cmd);
+        Ok(cmd)
     }
 
     unsafe fn save_readback(
@@ -1280,6 +1367,6 @@ mod tests {
 
     #[test]
     fn push_block_matches_the_shader() {
-        assert_eq!(std::mem::size_of::<Push>(), PUSH_SIZE as usize);
+        assert_eq!(std::mem::size_of::<Push>(), PARAM_SIZE as usize);
     }
 }
