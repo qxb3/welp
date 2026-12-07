@@ -1,0 +1,198 @@
+.TH WELP 1 "2026-12-07" "welp 1.0.0" "User Commands"
+.SH NAME
+welp \- a Wayland wallpaper daemon with shader transitions
+.SH SYNOPSIS
+.B welp
+.I daemon
+.RI [ options ]
+.br
+.B welp
+.I set
+.I IMAGE
+.RI [ options ]
+.br
+.B welp
+.I command
+.SH DESCRIPTION
+.B welp
+draws a wallpaper on every output as a
+.BR wlr\-layer\-shell
+background surface, and blends from one wallpaper to the next with a transition.
+The daemon owns the surfaces; every other subcommand talks to it over a unix socket in
+.BR $XDG_RUNTIME_DIR .
+.PP
+Transitions work in desktop coordinates rather than per screen, so a circle is one circle
+centred on the desk and a wipe is one edge that carries on into the next monitor. A single
+clock drives every output, which keeps displays with different refresh rates on the same
+instant. Shaders, including your own,
+.BR .frag
+files, can be used wherever a transition name is accepted.
+.SH COMMANDS
+.TP
+.B daemon
+Run the daemon. One process per session; it creates a layer surface per output and
+repaints only while a transition is running.
+.TP
+.BI set " IMAGE"
+Change the wallpaper, animated. Images may be PNG, JPEG or WebP.
+.TP
+.B list\-transitions
+List the built\-in transitions plus any
+.B .frag
+files found on disk. Works without a running daemon.
+.TP
+.B status
+Report the live backend and renderer, the outputs and their geometry, the current
+transition and the layout source.
+.TP
+.B ping
+Succeed if a daemon is listening.
+.TP
+.B stop
+Ask the daemon to shut down.
+.TP
+.B version
+Print the version. Also
+.BR \-\-version , " " \-V .
+.TP
+.B help
+Print the option summary.
+.SH DAEMON OPTIONS
+.TP
+.BR \-b ", " \-\-backend " " auto | gl | vulkan | cpu
+Renderer. The default,
+.BR auto ,
+tries GL and falls back to
+.B cpu
+with a warning. Vulkan is only available if the build included it.
+.TP
+.BR \-t ", " \-\-transition " " NAME
+Transition used when the daemon starts, and the default for later changes.
+.br
+.BR fade " " wipe " " slide " " circle " " dissolve " " ripple " " zoom " " blinds
+.TP
+.BR \-d ", " \-\-duration " " MS
+Transition length in milliseconds, up to 60000. Default 800.
+.TP
+.BR \-e ", " \-\-easing " " NAME
+Easing curve. Default
+.BR in\-out\-cubic .
+.br
+.BR linear " " in\-quad " " out\-quad " " in\-out\-quad " " in\-cubic " " out\-cubic
+.br
+.BR in\-out\-cubic " " in\-sine " " out\-sine " " in\-out\-sine " " in\-expo " " out\-expo
+.br
+.BR in\-out\-expo " " out\-back
+.TP
+.BR \-p ", " \-\-plane " " per\-output | desktop
+How the image is laid out over the outputs. See
+.BR PLANES .
+.TP
+.BR \-g ", " \-\-origin " " WHERE
+Start point for radial transitions. See
+.BR ORIGINS .
+.TP
+.BR \-w ", " \-\-wallpaper " " IMAGE
+Wallpaper to show at startup. Without it the daemon waits for
+.BR "welp set" .
+.TP
+.BR \-v ", " \-\-verbose
+Log output creation, configuration changes, layout recomputation and the socket path.
+.SH SET OPTIONS
+.TP
+.BR \-o ", " \-\-output " " NAME
+Change only this output; repeat for several. Default is all of them.
+.TP
+.BR \-t ", " \-\-transition " " NAME
+Transition for this change.
+.TP
+.BR \-d ", " \-\-duration " " MS
+Duration for this change.
+.TP
+.BR \-e ", " \-\-easing " " NAME
+Easing for this change.
+.TP
+.BR \-p ", " \-\-plane " " per\-output | desktop
+Plane for this change.
+.TP
+.BR \-g ", " \-\-origin " " WHERE
+Origin for this change.
+.SH PLANES
+.TP
+.B per\-output
+Each output cover\-crops the image to itself (default). Transitions still sweep the whole
+desktop, so a slide crosses the bezel.
+.TP
+.B desktop
+The image is one picture over the desktop bounding box, so during
+.B slide
+and
+.B zoom
+the content flows across the bezel with no seam. Each output then shows its own slice.
+.SH ORIGINS
+For
+.B circle
+and
+.BR ripple :
+.BR center " (default), " top\-left ", " top\-right ", " bottom\-left ,
+.BR bottom\-right ", " random ", " cursor ,
+or an exact
+.IR X , Y
+desktop pixel. The origin is in desktop space, so a circle grows from one point and keeps
+going into the next monitor.
+.B cursor
+asks the compositor (Hyprland) for the pointer position and falls back to the centre.
+.SH SHADERS
+A transition may be any
+.B .frag
+file in
+.B $XDG_CONFIG_HOME/welp/shaders
+or
+.BR $WELP_SHADERS .
+Shaders compile lazily, cache by source hash, and never replace a working wallpaper when
+they fail to compile: the error is reported by
+.BR "welp set" .
+The shader contract
+.RB ( v_uv ,
+the
+.BR ww_* " helpers, " u_progress )
+is documented in
+.I docs/shaders.md
+in the source tree.
+.SH ENVIRONMENT
+.TP
+.B XDG_RUNTIME_DIR
+Where the daemon socket lives.
+.TP
+.B XDG_CONFIG_HOME
+Parent of the
+.B welp/shaders
+directory.
+.TP
+.B WELP_SHADERS
+Overrides the shader directory.
+.TP
+.B WELP_DUMP_FRAMES
+Directory to write one PNG per 25% step of every transition, for shader authoring.
+.TP
+.B WELP_FRAME_LOG
+File to append one line per painted frame to: output, monotonic nanoseconds, progress and
+the microseconds spent painting.
+.SH EXAMPLES
+.nf
+welp daemon --wallpaper ~/pictures/mountains.png &
+welp set ~/pictures/city.png --transition wipe
+welp set ~/pictures/night.png --transition ripple --duration 1200 --origin cursor
+welp set ~/pictures/a.png --output DP-1 --transition slide
+welp set ~/pictures/b.png --plane desktop --transition slide --duration 1200
+.fi
+.SH EXIT STATUS
+0 on success, 1 when the daemon reports an error or is unreachable, 2 on a usage error.
+.SH SEE ALSO
+.BR sway (1),
+.BR hyprctl (1),
+.BR systemctl (1)
+.PP
+The systemd user unit in
+.I contrib/welp.service
+starts the daemon with the graphical session.

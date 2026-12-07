@@ -20,7 +20,9 @@ spans both screens rather than restarting on the second one.
   is a single edge that carries on into the next monitor instead of restarting per
   screen. One shared clock keeps a 60 Hz and a 144 Hz display on the same instant.
 - **Two GPU backends and a software one.** `gl` (EGL + GLES2) and `vulkan` run custom
-  GLSL; `cpu` needs nothing but `wl_shm`. `auto` tries GL and falls back cleanly.
+  GLSL; `cpu` needs nothing but `wl_shm`. `auto` tries GL and falls back cleanly. Vulkan
+  is a cargo feature, on by default; without it the binary has no `ash` or `shaderc`
+  dependency at all.
 - **Eight transitions** on every backend: `fade wipe slide circle dissolve ripple zoom
   blinds`, plus any `.frag` file you drop in the shader directory.
 - **Idle means idle.** With no transition running the daemon blocks in `poll(2)` with no
@@ -32,16 +34,38 @@ spans both screens rather than restarting on the second one.
 
 - A Wayland compositor with `zwlr_layer_shell_v1` (sway, Hyprland, river, niri, …)
 - GL backend: EGL + OpenGL ES 2 (`libEGL.so.1`, `libGLESv2.so.2`)
-- Vulkan backend: `libvulkan.so.1` at runtime, and a C++ toolchain with `cmake` and
-  `python3` to build the bundled `shaderc` at compile time
+- Vulkan backend: `libvulkan.so.1` at runtime, plus a GLSL compiler — see below
 - CPU backend: just `wl_shm`
+- Link-time: `libwayland-client`, `libwayland-egl`, `libffi`
+
+### The Vulkan backend's GLSL compiler
+
+`shaderc` compiles shaders at runtime, and it comes one of two ways:
+
+| build | what you get | needs |
+|---|---|---|
+| default (`--features vulkan`) | links the distro's `shaderc`, so `libshaderc_shared`, `libglslang` and `libSPIRV-Tools` are runtime dependencies | `shaderc` installed at build time |
+| `--features vendored-shaderc` | compiles the copy bundled in the crate into the binary; nothing shaderc-shaped at runtime | `cmake`, `python3`, a C++ toolchain |
+
+The vendored build is what the release tarballs use, because glslang's soname moves
+between distro releases and a linked binary then only runs on the machine that built it.
+Distro packagers normally want the opposite: link the distro's `shaderc` and declare the
+dependency.
 
 ## Build
 
 ```sh
-cargo build --release
+cargo build --release                              # GL + CPU + Vulkan
+cargo build --release --no-default-features        # GL + CPU only: no C++, no shaderc
+cargo build --release --features vendored-shaderc  # self-contained, for redistribution
 sudo install -m755 target/release/welp /usr/local/bin/welp
+sudo install -Dm644 contrib/welp.1 /usr/local/share/man/man1/welp.1
 ```
+
+`cargo install welp` works too and puts the binary in `~/.cargo/bin`.
+
+Installing `contrib/welp.1` gives you `man welp`; it covers the commands, options,
+planes, origins, transitions and easings.
 
 ## Quick start
 
@@ -241,6 +265,29 @@ the other. The tests pin the CPU reference (`endpoints_are_exact_for_every_prese
 `stitched_outputs_match_a_single_desktop_render`), compile every built-in for both GPU
 backends, and check that the parameter block matches the shader source. Layout parsing
 is tested against the captured compositor output in `tests/fixtures/`.
+
+`cargo test --no-default-features` runs the suite without Vulkan (54 of the 57 tests).
+
+## Versioning
+
+`welp` follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html), tagged
+`vMAJOR.MINOR.PATCH`.
+
+- **Major** — something already in use breaks: a command or flag that scripts call, the
+  IPC line protocol in `$XDG_RUNTIME_DIR/welp-*.sock`, a `WELP_*` variable, the unit
+  name, or the shader contract (`v_uv`, the `ww_*` helpers, what `u_progress` means) in a
+  way that changes what an existing `.frag` draws.
+- **Minor** — additive: a transition, a flag, an easing, a helper in the shader preamble.
+  Existing shaders, scripts and unit files keep working.
+- **Patch** — fixes, performance, docs.
+
+A transition that looks different is still a patch as long as the contract holds:
+mid-transition pixels are not an interface, the endpoints are (and they are tested).
+The 0.x line was the exception — 0.1.0 was the first build worth publishing, and 1.0.0
+froze the shader contract and the IPC protocol.
+
+Release notes are a flat list of the release's commits, one per line, oldest first, as
+`@author subject`.
 
 ## License
 
