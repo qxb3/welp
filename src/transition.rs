@@ -35,6 +35,7 @@
 //! vec2 ww_picture(vec2 duv);      // desktop uv -> picture uv (below)
 //! vec4 ww_from_p(vec2 puv);       // previous wallpaper at a picture uv
 //! vec4 ww_to_p(vec2 puv);         // next wallpaper at a picture uv
+//! float ww_sweep(float p);        // desktop-wide progress seen from this output
 //! float ww_dist(vec2 duv);        // 0 at u_origin, 1 at the farthest desktop corner
 //! float ww_hash(vec2 p);          // stable 0..1 noise
 //! ```
@@ -50,11 +51,14 @@
 //!   output samples the same rect, so content moves across the bezel seamlessly.
 //!
 //! A preset that moves the picture (slide) works in **picture space** — `ww_picture`
-//! maps a desktop uv to 0..1 over the picture the plane chose — because 1.0 there is
-//! one panel width per-output but the whole desktop for a spanning picture. Shifting a
-//! desktop uv instead moves a panel's picture by a fraction of the desktop width, which
-//! runs it off the end of its own crop and clamps most of the screen to the edge
-//! column.
+//! maps a desktop uv to 0..1 over the picture the plane chose — and drives that move
+//! with `ww_sweep(u_progress)`, so the edge sweeping across the desktop is in the same
+//! place on screen in both planes and a monitor takes its turn only when the sweep
+//! reaches it. `ww_sweep` is exactly `u_progress` on the desktop plane, `u_progress`
+//! again for a single output, and a shifted window on each panel of a per-output
+//! desktop; one picture width of picture space is then a panel width, so nothing runs
+//! off the end of its own crop and gets clamped, and the pixels per second match the
+//! desktop-wide sweep.
 
 use std::path::{Path, PathBuf};
 
@@ -239,6 +243,21 @@ impl Canvas {
         }
     }
 
+    /// A left-to-right sweep across the desktop, seen from this canvas: 0 until the
+    /// edge reaches the output's right side, 1 once it has left its left side. The
+    /// edge lands at the same screen position in both planes, so a panel takes its
+    /// turn when the sweep arrives instead of running the whole transition itself.
+    pub fn sweep(&self, p: f32) -> f32 {
+        let (left, wide) = match self.plane {
+            Plane::Desktop => (0.0, 1.0),
+            Plane::PerOutput => (
+                self.origin.0 / self.desktop.0.max(1.0),
+                self.size.0 / self.desktop.0.max(1.0),
+            ),
+        };
+        ((p - (1.0 - left - wide)) / wide.max(1e-4)).clamp(0.0, 1.0)
+    }
+
     /// True when desktop uv lands exactly on source pixel centres, so presets that
     /// only mix pixels can index the image directly instead of sampling bilinearly.
     pub fn pixel_aligned(&self) -> bool {
@@ -417,6 +436,16 @@ vec2 ww_picture(vec2 duv) {
     return mix(ww_local(duv), duv, u_plane);
 }
 
+// A left-to-right sweep that crosses the desktop once, seen from this output: 0 until
+// the edge reaches its right side, 1 once the edge has left its left side. The edge
+// lands at the same screen position in both planes, so a small monitor no longer
+// finishes its share of the transition before the sweep gets there.
+float ww_sweep(float p) {
+    float left = mix(u_output_origin.x / max(u_desktop_size.x, 1.0), 0.0, u_plane);
+    float wide = mix(u_output_size.x / max(u_desktop_size.x, 1.0), 1.0, u_plane);
+    return clamp((p - (1.0 - left - wide)) / max(wide, 1e-4), 0.0, 1.0);
+}
+
 vec4 ww_pick(sampler2D tex, vec2 rect_uv, vec2 rect_size, vec2 duv) {
     vec2 uv = mix(ww_local(duv), duv, u_plane);
     vec2 c = clamp(uv, 0.0, 1.0);
@@ -533,6 +562,12 @@ vec2 ww_local(vec2 duv) {
 
 vec2 ww_picture(vec2 duv) {
     return mix(ww_local(duv), duv, u_plane);
+}
+
+float ww_sweep(float p) {
+    float left = mix(u_output_origin.x / max(u_desktop_size.x, 1.0), 0.0, u_plane);
+    float wide = mix(u_output_size.x / max(u_desktop_size.x, 1.0), 1.0, u_plane);
+    return clamp((p - (1.0 - left - wide)) / max(wide, 1e-4), 0.0, 1.0);
 }
 
 vec4 ww_pick(sampler2D tex, vec2 rect_uv, vec2 rect_size, vec2 duv) {
@@ -843,15 +878,16 @@ pub fn blend_rows(
                 }
                 Builtin::Slide => {
                     // The old image slides out to the left, the new one follows it in, as
-                    // one strip. `source_uv` is picture space, so a shift of 1.0 is one
-                    // panel width per-output and the whole desktop for a spanning
-                    // picture — shifting the desktop uv instead would run the picture
-                    // past the end of its own crop and clamp a whole panel to the edge.
+                    // one strip sweeping the desktop. `source_uv` is picture space, and
+                    // the sweep makes one picture width equal one panel width, so the
+                    // move never leaves the crop and the edge stays at the same screen
+                    // position as the desktop-wide version.
                     let (su, sv) = canvas.source_uv(duv);
-                    if su + p < 1.0 {
-                        imageutil::sample(from, src_w, src_h, su + p, sv)
+                    let q = canvas.sweep(p) + su;
+                    if q < 1.0 {
+                        imageutil::sample(from, src_w, src_h, q, sv)
                     } else {
-                        imageutil::sample(to, src_w, src_h, su - (1.0 - p), sv)
+                        imageutil::sample(to, src_w, src_h, q - 1.0, sv)
                     }
                 }
                 Builtin::Circle => {
@@ -1339,10 +1375,55 @@ mod tests {
         }
     }
 
-    /// The slide must scroll the picture the plane handed it, not a fraction of the
-    /// desktop. Shifting desktop uv on a 300 px panel inside a 900 px desktop moved the
-    /// picture 450 px, so most of the panel sampled past its own crop and clamped to the
-    /// edge column — the smeared band this pins down.
+    /// The slide has to be one sweep across the desktop in both planes: with a panel
+    /// that does not start at the desktop's left edge, the edge must arrive at the same
+    /// screen position as a desktop-wide slide puts it, and nothing may move before it
+    /// gets there. Panels used to run the whole transition themselves, so a narrow
+    /// monitor finished before the sweep reached it.
+    #[test]
+    fn per_output_slide_rides_the_desktop_sweep() {
+        let (dw, dh) = (2560usize, 120usize);
+        let (ow, oh) = (1920usize, 120usize);
+        let ox = 320.0f32;
+        let canvas = Canvas {
+            origin: (ox, 0.0),
+            size: (ow as f32, oh as f32),
+            desktop: (dw as f32, dh as f32),
+            scale: 1.0,
+            plane: Plane::PerOutput,
+            origin_px: (ox + ow as f32 / 2.0, oh as f32 / 2.0),
+        };
+        let (from, to) = (vec![0u8; ow * oh * 4], vec![255u8; ow * oh * 4]);
+
+        for p in [0.0, 0.1, 0.3, 0.5, 0.7, 0.9, 1.0] {
+            let mut out = vec![0u8; ow * oh * 4];
+            blend_rows(
+                Builtin::Slide, &canvas, p, &from, &to, ow, oh, ow, oh, 0, oh, &mut out,
+                Order::Rgba,
+            );
+            // Desktop column the edge sits at, and where that lands on this panel.
+            let edge = (1.0 - p) * dw as f32;
+            let local = edge - ox;
+            if local <= 0.0 || local >= ow as f32 {
+                let want = if local <= 0.0 { 255 } else { 0 };
+                assert!(
+                    out.iter().step_by(4).all(|&v| v == want),
+                    "p={p}: edge at desktop x {edge} is off this panel, so it must be all {want}"
+                );
+            } else {
+                let x = (0..ow)
+                    .find(|x| out[x * 4] >= 128)
+                    .expect("edge on this panel, so part of it is new");
+                assert!(
+                    (x as f32 - local).abs() <= 1.5,
+                    "p={p}: edge at panel x {x}, desktop sweep puts it at {local}"
+                );
+            }
+        }
+    }
+
+    /// Inside its turn the panel scrolls its own pair at 1:1, so no column is smeared:
+    /// the bug this pins down clamped most of a panel to a single edge column.
     #[test]
     fn per_output_slide_scrolls_one_panel_width() {
         let (ow, oh) = (300usize, 100usize);
@@ -1358,25 +1439,29 @@ mod tests {
             img
         };
         let (from, to) = (ramp(20), ramp(240));
+        // Panel at the desktop's left edge, one third of its width: the sweep arrives at
+        // p = 2/3 and clears the panel at p = 1, so 5/6 is halfway through its turn.
         let canvas = Canvas {
-            origin: (600.0, 0.0),
+            origin: (0.0, 0.0),
             size: (ow as f32, oh as f32),
             desktop: (900.0, 100.0),
             scale: 1.0,
             plane: Plane::PerOutput,
-            origin_px: (450.0, 50.0),
+            origin_px: (150.0, 50.0),
         };
 
-        let p = 0.5f32;
+        let p = 5.0 / 6.0;
         let mut out = vec![0u8; ow * oh * 4];
         blend_rows(
             Builtin::Slide, &canvas, p, &from, &to, ow, oh, ow, oh, 0, oh, &mut out, Order::Rgba,
         );
 
-        // The seam sits at local x = 1 - p: left of it the old picture's right half
-        // scrolls at 1:1 (output x shows source x + p*ow), right of it the new picture's
+        // The seam sits at local x = 1 - q: left of it the old picture's right half
+        // scrolls at 1:1 (output x shows source x + q*ow), right of it the new picture's
         // left half comes in the same way.
-        let shift = (p * ow as f32) as usize;
+        let q = canvas.sweep(p);
+        assert!((q - 0.5).abs() < 1e-4, "5/6 of the desktop is half of this panel's turn");
+        let shift = (q * ow as f32) as usize;
         let seam = ow - shift;
         for y in 0..oh {
             for x in 0..ow {
