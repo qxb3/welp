@@ -20,7 +20,8 @@ USAGE
   welp stop                        shut the daemon down
 
 DAEMON OPTIONS
-  -b, --backend <auto|gl|cpu>      renderer (default: auto, GL then CPU)
+  -b, --backend <auto|gl|vulkan|cpu>
+                                   renderer (default: auto: GL, then CPU)
   -t, --transition <NAME>          default transition (default: fade)
   -d, --duration <MS>              default duration in ms (default: 800)
   -e, --easing <NAME>              default easing (default: in-out-cubic)
@@ -347,8 +348,20 @@ mod tests {
     }
 
     #[test]
+    fn daemon_accepts_every_backend() {
+        for name in ["auto", "gl", "vulkan", "cpu"] {
+            match parse(&args(&format!("daemon --backend {name}"))).expect(name) {
+                Action::Daemon(cfg) => {
+                    assert_eq!(cfg.backend, Backend::from_name(name).unwrap())
+                }
+                _ => panic!("{name} did not parse as a daemon config"),
+            }
+        }
+    }
+
+    #[test]
     fn daemon_rejects_bad_values() {
-        assert!(parse(&args("daemon --backend vulkan")).is_err());
+        assert!(parse(&args("daemon --backend d3d11")).is_err());
         assert!(parse(&args("daemon --duration soon")).is_err());
         assert!(parse(&args("daemon --easing wobbly")).is_err());
         assert!(parse(&args("daemon --transition")).is_err());

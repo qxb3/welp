@@ -7,7 +7,8 @@
 //! * [`transition`] owns the look of a transition: the same eight presets exist twice,
 //!   once as GLSL (GPU backend) and once as tight scalar code (CPU backend), plus any
 //!   user `.frag` files found in the shader directory.
-//! * [`gl_painter`] / [`cpu_painter`] own presentation, one `wl_surface` per output.
+//! * [`gl_painter`], [`vk_painter`] / [`cpu_painter`] own presentation, one `wl_surface`
+//!   per output.
 
 pub mod cli;
 pub mod cpu_painter;
@@ -18,3 +19,4 @@ pub mod ipc;
 pub mod layout;
 pub mod timeline;
 pub mod transition;
+pub mod vk_painter;
