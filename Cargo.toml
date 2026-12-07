@@ -3,9 +3,9 @@ name = "welp"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.80"
-description = "A fast, lightweight Wayland wallpaper daemon with shader transitions and multi-monitor sync"
+description = "A very cool Wayland wallpaper daemon."
 license = "MIT"
-repository = "https://github.com/example/welp"
+repository = "https://github.com/qxb3/welp"
 readme = "README.md"
 
 [dependencies]
