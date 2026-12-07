@@ -8,7 +8,8 @@
 //!   once as GLSL (GPU backend) and once as tight scalar code (CPU backend), plus any
 //!   user `.frag` files found in the shader directory.
 //! * [`gl_painter`], [`vk_painter`] / [`cpu_painter`] own presentation, one `wl_surface`
-//!   per output.
+//!   per output. The Vulkan one is behind the `vulkan` feature, on by default; without
+//!   it the binary has no `ash`/`shaderc` dependency at all.
 
 pub mod cli;
 pub mod cpu_painter;
@@ -19,4 +20,5 @@ pub mod ipc;
 pub mod layout;
 pub mod timeline;
 pub mod transition;
+#[cfg(feature = "vulkan")]
 pub mod vk_painter;

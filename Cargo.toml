@@ -1,12 +1,21 @@
 [package]
 name = "welp"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 rust-version = "1.80"
 description = "A very cool Wayland wallpaper daemon."
 license = "MIT"
 repository = "https://github.com/qxb3/welp"
 readme = "README.md"
+exclude = ["docs/*.mp4", "docs/*.webp"]
+
+[features]
+default = ["vulkan"]
+# Vulkan backend: `ash` for the API, `shaderc` to compile GLSL at runtime.
+vulkan = ["dep:ash", "dep:shaderc"]
+# Compile shaderc into the binary instead of linking the system library. Release
+# artifacts use this so they do not depend on a distro's glslang soname.
+vendored-shaderc = ["vulkan", "shaderc/build-from-source"]
 
 [dependencies]
 # Wayland. The system-lib backend is required so we can hand raw pointers to EGL.
@@ -22,8 +31,8 @@ serde_json = "1"
 
 # CPU backend is float32-free on purpose; image decoding only happens once per wallpaper.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
-ash = "0.38.0"
-shaderc = "0.10.1"
+ash = { version = "0.38.0", optional = true }
+shaderc = { version = "0.10.1", optional = true }
 
 [profile.release]
 opt-level = 3

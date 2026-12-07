@@ -40,11 +40,12 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 
 use crate::cpu_painter::CpuPainter;
 use crate::gl_painter::{GlPainter, OutputGeom, Scene};
-use crate::vk_painter::VkPainter;
 use crate::ipc::{self, IpcListener, Request};
 use crate::layout::{Compositor, HeadPos};
 use crate::timeline::{Easing, Timeline};
 use crate::transition::{OriginSpec, Plane, ShaderLibrary};
+#[cfg(feature = "vulkan")]
+use crate::vk_painter::VkPainter;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
@@ -141,6 +142,7 @@ impl Output {
 /// exactly one of these exists for the whole daemon.
 enum Painter {
     Gl(Box<GlPainter>),
+    #[cfg(feature = "vulkan")]
     Vk(Box<VkPainter>),
     Cpu(Box<CpuPainter>),
 }
@@ -149,6 +151,7 @@ impl Painter {
     fn info(&self) -> &str {
         match self {
             Painter::Gl(p) => p.info(),
+            #[cfg(feature = "vulkan")]
             Painter::Vk(p) => p.info(),
             Painter::Cpu(p) => p.info(),
         }
@@ -157,6 +160,7 @@ impl Painter {
     fn backend_name(&self) -> &'static str {
         match self {
             Painter::Gl(_) => "gl",
+            #[cfg(feature = "vulkan")]
             Painter::Vk(_) => "vulkan",
             Painter::Cpu(_) => "cpu",
         }
@@ -176,6 +180,7 @@ impl Painter {
             Painter::Gl(p) => p.ensure_window(id, surface, bw, bh),
             // SAFETY: the surface belongs to this output and outlives the swapchain
             // built from it.
+            #[cfg(feature = "vulkan")]
             Painter::Vk(p) => unsafe {
                 p.ensure_window(id, surface.id().as_ptr() as *mut _, bw as u32, bh as u32)
             },
@@ -191,6 +196,7 @@ impl Painter {
     ) -> Result<Option<WlBuffer>, String> {
         match self {
             Painter::Gl(p) => p.paint(out.id, scene, dump).map(|_| None),
+            #[cfg(feature = "vulkan")]
             Painter::Vk(p) => p.paint(out.id, scene, dump).map(|_| None),
             Painter::Cpu(p) => p.paint(out.id, scene, dump).map(Some),
         }
@@ -207,6 +213,7 @@ impl Painter {
     ) -> Result<(), String> {
         match self {
             Painter::Gl(p) => p.prepare(path),
+            #[cfg(feature = "vulkan")]
             Painter::Vk(p) => p.prepare(path),
             Painter::Cpu(p) => {
                 let canvas = crate::transition::Canvas {
@@ -226,6 +233,7 @@ impl Painter {
     fn validate_transition(&mut self, name: &str) -> Result<(), String> {
         match self {
             Painter::Gl(p) => p.preflight(name),
+            #[cfg(feature = "vulkan")]
             Painter::Vk(p) => p.preflight(name),
             Painter::Cpu(p) => p.resolve(name).map(|_| ()),
         }
@@ -234,6 +242,7 @@ impl Painter {
     fn forget(&mut self, id: usize) {
         match self {
             Painter::Gl(p) => p.forget_window(id),
+            #[cfg(feature = "vulkan")]
             Painter::Vk(p) => p.forget_window(id),
             Painter::Cpu(p) => p.forget_window(id),
         }
@@ -242,6 +251,7 @@ impl Painter {
     fn destroy(&mut self) {
         match self {
             Painter::Gl(p) => p.destroy(),
+            #[cfg(feature = "vulkan")]
             Painter::Vk(p) => p.destroy(),
             Painter::Cpu(p) => p.destroy(),
         }
@@ -322,9 +332,19 @@ impl Daemon {
             Backend::Gl => Painter::Gl(Box::new(unsafe {
                 GlPainter::new(display_ptr(&conn), shaders.clone())?
             })),
-            Backend::Vulkan => Painter::Vk(Box::new(unsafe {
-                VkPainter::new(display_ptr(&conn), shaders.clone())?
-            })),
+            Backend::Vulkan => {
+                #[cfg(feature = "vulkan")]
+                {
+                    Painter::Vk(Box::new(unsafe {
+                        VkPainter::new(display_ptr(&conn), shaders.clone())?
+                    }))
+                }
+                #[cfg(not(feature = "vulkan"))]
+                return Err(
+                    "this build has no Vulkan backend (rebuild with --features vulkan, or use gl or cpu)"
+                        .to_string(),
+                );
+            }
             Backend::Cpu => {
                 let shm = shm.clone().ok_or_else(|| {
                     "the compositor does not advertise wl_shm, which the CPU backend needs"
