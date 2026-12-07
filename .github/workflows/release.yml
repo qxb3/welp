@@ -121,6 +121,8 @@ jobs:
     needs: [build-gnu, build-musl]
     runs-on: ubuntu-24.04
     steps:
+      # `gh release create` runs git commands, so it needs a repository here.
+      - uses: actions/checkout@v4
       - name: resolve the version
         run: |
           tag="${{ inputs.tag || github.ref_name }}"
