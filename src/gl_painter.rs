@@ -333,15 +333,10 @@ impl GlPainter {
         if let Some(tex) = self.textures.get(path) {
             return Ok(tex.clone());
         }
-        let img = imageutil::load(path)?;
-        // GL textures start at the bottom-left, decoded images at the top-left. Upload
-        // bottom-up so that v=0 is the bottom of the picture and the result is upright.
-        let stride = img.width as usize * 4;
-        let mut rows = vec![0u8; img.rgba.len()];
-        for y in 0..img.height as usize {
-            let src = (img.height as usize - 1 - y) * stride;
-            rows[y * stride..(y + 1) * stride].copy_from_slice(&img.rgba[src..src + stride]);
-        }
+        // GL textures start at the bottom-left, decoded images at the top-left, so the
+        // rows are converted straight into that order: v=0 is the bottom of the picture
+        // and the result is upright.
+        let img = imageutil::load_bottom_up(path)?;
 
         // SAFETY: texture creation on our own context.
         let tex = unsafe {
@@ -360,7 +355,7 @@ impl GlPainter {
                 0,
                 glow::RGBA,
                 glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(Some(&rows)),
+                glow::PixelUnpackData::Slice(Some(&img.rgba)),
             );
             GpuTexture { id, width: img.width, height: img.height }
         };

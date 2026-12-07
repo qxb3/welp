@@ -28,14 +28,87 @@ impl Image {
 
 /// Decode an image file into RGBA8.
 pub fn load(path: &Path) -> Result<Image, String> {
+    decode(path, false)
+}
+
+/// Decode an image into RGBA8 with the rows stored bottom-up, which is what a GL
+/// texture expects. Converted straight into that order, so no second full-size pass
+/// is needed to flip a large wallpaper.
+pub fn load_bottom_up(path: &Path) -> Result<Image, String> {
+    decode(path, true)
+}
+
+fn decode(path: &Path, flip: bool) -> Result<Image, String> {
     let decoded = image::open(path)
         .map_err(|e| format!("cannot decode {}: {e}", path.display()))?;
-    let rgba = decoded.to_rgba8();
-    let (width, height) = (rgba.width(), rgba.height());
+    let (width, height) = (decoded.width(), decoded.height());
     if width == 0 || height == 0 {
         return Err(format!("{} is empty", path.display()));
     }
-    Ok(Image { width, height, rgba: rgba.into_raw() })
+    Ok(Image { width, height, rgba: to_rgba8(decoded, flip) })
+}
+
+/// RGBA8 conversion for the pixel formats a wallpaper actually arrives in.
+///
+/// `DynamicImage::to_rgba8` goes through the crate's generic per-pixel conversion,
+/// which costs more than the decode itself on a large greyscale PNG (220 ms for 20
+/// megapixels). These loops are byte expansion and nothing else; anything unusual
+/// still takes the crate's path.
+fn to_rgba8(img: image::DynamicImage, flip: bool) -> Vec<u8> {
+    use image::DynamicImage as D;
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let stride = w * 4;
+    let mut out = vec![0u8; stride * h];
+    // Row `y` of the source goes to row `y` of the result, or to the mirrored row
+    // when the caller wants the buffer bottom-up.
+    let row = |y: usize| if flip { h - 1 - y } else { y };
+
+    match img {
+        D::ImageLuma8(buf) => {
+            let src = buf.into_raw();
+            for y in 0..h {
+                let dst = &mut out[row(y) * stride..][..stride];
+                for (px, &v) in dst.chunks_exact_mut(4).zip(&src[y * w..][..w]) {
+                    px[0] = v;
+                    px[1] = v;
+                    px[2] = v;
+                    px[3] = 255;
+                }
+            }
+        }
+        D::ImageLumaA8(buf) => {
+            let src = buf.into_raw();
+            for y in 0..h {
+                let dst = &mut out[row(y) * stride..][..stride];
+                for (px, sp) in dst.chunks_exact_mut(4).zip(src[y * w * 2..][..w * 2].chunks_exact(2)) {
+                    px[0] = sp[0];
+                    px[1] = sp[0];
+                    px[2] = sp[0];
+                    px[3] = sp[1];
+                }
+            }
+        }
+        D::ImageRgb8(buf) => {
+            let src = buf.into_raw();
+            for y in 0..h {
+                let dst = &mut out[row(y) * stride..][..stride];
+                for (px, sp) in dst.chunks_exact_mut(4).zip(src[y * w * 3..][..w * 3].chunks_exact(3)) {
+                    px[0] = sp[0];
+                    px[1] = sp[1];
+                    px[2] = sp[2];
+                    px[3] = 255;
+                }
+            }
+        }
+        other => {
+            let conv = other.to_rgba8();
+            let src = conv.as_raw();
+            for y in 0..h {
+                out[row(y) * stride..][..stride].copy_from_slice(&src[y * stride..][..stride]);
+            }
+        }
+    }
+    out
 }
 
 /// A region of the source image, in normalised 0..1 texture coordinates.
@@ -191,6 +264,48 @@ mod tests {
         let img = Image { width: 2, height: 1, rgba: vec![0, 0, 0, 255, 255, 255, 255, 255] };
         assert_eq!(sample(&img.rgba, 2, 1, -5.0, 0.5), [0, 0, 0, 255]);
         assert_eq!(sample(&img.rgba, 2, 1, 5.0, 0.5), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn greyscale_and_rgb_convert_to_opaque_rgba() {
+        let luma = || {
+            image::DynamicImage::ImageLuma8(
+                image::ImageBuffer::from_raw(2, 1, vec![10u8, 20]).unwrap(),
+            )
+        };
+        assert_eq!(to_rgba8(luma(), false), vec![10, 10, 10, 255, 20, 20, 20, 255]);
+
+        let rgb = image::DynamicImage::ImageRgb8(
+            image::ImageBuffer::from_raw(2, 1, vec![1u8, 2, 3, 4, 5, 6]).unwrap(),
+        );
+        assert_eq!(to_rgba8(rgb, false), vec![1, 2, 3, 255, 4, 5, 6, 255]);
+
+        let luma_a = image::DynamicImage::ImageLumaA8(
+            image::ImageBuffer::from_raw(1, 1, vec![9u8, 7]).unwrap(),
+        );
+        assert_eq!(to_rgba8(luma_a, false), vec![9, 9, 9, 7]);
+    }
+
+    #[test]
+    fn bottom_up_conversion_mirrors_whole_rows() {
+        // Two 1-pixel rows: the second source row must land first.
+        let img = image::DynamicImage::ImageLuma8(
+            image::ImageBuffer::from_raw(1, 2, vec![1u8, 2]).unwrap(),
+        );
+        assert_eq!(to_rgba8(img, true), vec![2, 2, 2, 255, 1, 1, 1, 255]);
+    }
+
+    #[test]
+    fn sixteen_bit_sources_still_convert() {
+        // Falls back to the crate; the pixels must still be opaque RGBA8.
+        let img = image::DynamicImage::ImageRgb16(
+            image::ImageBuffer::from_raw(1, 1, vec![65535u16, 0, 32768]).unwrap(),
+        );
+        let out = to_rgba8(img, false);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0], 255);
+        assert_eq!(out[1], 0);
+        assert_eq!(out[3], 255);
     }
 
     #[test]
