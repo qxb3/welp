@@ -1,0 +1,114 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "tag to publish, e.g. v1.0.0"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.target }} ${{ matrix.variant }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # `arm` runners only exist for public repositories; drop the aarch64 entries if
+          # this is ever run privately.
+          - { runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu, variant: full }
+          - { runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu, variant: minimal }
+          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, variant: full }
+          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, variant: minimal }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: resolve the version
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then tag="${{ inputs.tag }}"; fi
+          echo "TAG=${tag}" >> "$GITHUB_ENV"
+          echo "VERSION=${tag#v}" >> "$GITHUB_ENV"
+      - name: system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libwayland-dev libffi-dev
+          if [ "${{ matrix.variant }}" = full ]; then
+            sudo apt-get install -y --no-install-recommends cmake g++ python3
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.variant }}
+      # `full` compiles shaderc into the binary so it does not depend on a distro's
+      # libglslang soname; `minimal` is GL + CPU only, with no C++ toolchain involved.
+      - name: build
+        run: |
+          if [ "${{ matrix.variant }}" = full ]; then
+            cargo build --release --locked --features vendored-shaderc
+          else
+            cargo build --release --locked --no-default-features
+          fi
+      - name: stage
+        run: |
+          name="welp-v${VERSION}-${{ matrix.target }}"
+          if [ "${{ matrix.variant }}" = minimal ]; then name="${name}-minimal"; fi
+          mkdir -p "dist/${name}"
+          install -Dm755 target/release/welp "dist/${name}/bin/welp"
+          install -Dm644 contrib/welp.1 "dist/${name}/share/man/man1/welp.1"
+          install -Dm644 contrib/welp.service "dist/${name}/share/systemd/user/welp.service"
+          install -Dm644 LICENSE "dist/${name}/LICENSE"
+          install -Dm644 README.md "dist/${name}/README.md"
+          tar -C dist -czf "dist/${name}.tar.gz" "${name}"
+          rm -rf "dist/${name}"
+          cd dist && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256"
+          echo "ARTIFACT=${name}" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: |
+            dist/${{ env.ARTIFACT }}.tar.gz
+            dist/${{ env.ARTIFACT }}.tar.gz.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: resolve the version
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then tag="${{ inputs.tag }}"; fi
+          echo "TAG=${tag}" >> "$GITHUB_ENV"
+          rm -rf notes.md
+      - name: release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Every commit in the release, oldest first, as `@author subject`. Commits whose
+          # author has no GitHub account fall back to the name on the commit.
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/commits?sha=${TAG}&per_page=100" \
+            --jq '.[] | "@\(.author.login // .commit.author.name) \(.commit.message | split("\n")[0])"' \
+            | tac > notes.md
+          echo "notes.md: $(wc -l < notes.md) lines"
+      - name: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${TAG}" dist/*.tar.gz dist/*.sha256 \
+            --title "${TAG}" --notes-file notes.md --verify-tag

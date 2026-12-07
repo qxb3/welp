@@ -1,0 +1,41 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libwayland-dev libffi-dev libshaderc-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: cache
+        uses: Swatinem/rust-cache@v2
+      # Default features link the distro's shaderc, which is what a packager gets, and
+      # keeps CI off the vendored C++ build.
+      - name: clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: test
+        run: cargo test
+      # The GL + CPU build must stay free of ash and shaderc: this is what Alpine and
+      # any distro without a C++ toolchain will build.
+      - name: clippy without vulkan
+        run: cargo clippy --all-targets --no-default-features -- -D warnings
+      - name: test without vulkan
+        run: cargo test --no-default-features
+      # `welp --version` and `list-transitions` work with no compositor, which makes them
+      # the checks a packager can run in a build sandbox.
+      - name: packaging smoke test
+        run: |
+          cargo build --no-default-features
+          ./target/debug/welp --version
+          ./target/debug/welp list-transitions | grep -qx fade
