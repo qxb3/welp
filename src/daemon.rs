@@ -683,20 +683,16 @@ impl Daemon {
             }
         });
 
-        if let Some(path) = &self.frame_log {
-            use std::io::Write as _;
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-            {
-                let now_ns = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0);
-                let _ = writeln!(f, "{}\t{now_ns}\t{progress:.4}", self.outputs[idx].label());
-            }
-        }
+        // Timestamp before the draw, and the draw's own cost after it: pacing and
+        // per-frame backend cost then come out of one log.
+        let frame_ns = if self.frame_log.is_some() {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        } else {
+            0
+        };
 
         let animating = self.transition.is_some();
         let out = &mut self.outputs[idx];
@@ -708,7 +704,10 @@ impl Daemon {
             out.last_dump_bucket = bucket;
         }
 
-        match self.painter.paint(out, &scene, dump.as_deref()) {
+        let paint_start = std::time::Instant::now();
+        let painted = self.painter.paint(out, &scene, dump.as_deref());
+        let paint_us = paint_start.elapsed().as_micros();
+        match painted {
             Ok(Some(buffer)) => {
                 let (bw, bh) = geom.buffer_size();
                 out.surface.attach(Some(&buffer), 0, 0);
@@ -719,6 +718,18 @@ impl Daemon {
             Err(e) => eprintln!("welp: paint failed: {e}"),
         }
         out.needs_paint = false;
+        let label = self.outputs[idx].label();
+
+        if let Some(path) = &self.frame_log {
+            use std::io::Write as _;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = writeln!(f, "{label}\t{frame_ns}\t{progress:.4}\t{paint_us}");
+            }
+        }
     }
 
     fn paint_dirty(&mut self) {
