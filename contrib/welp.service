@@ -1,0 +1,16 @@
+[Unit]
+Description=welp Wayland wallpaper daemon
+Documentation=https://github.com/example/welp
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+# Point --wallpaper at an image, or drop the flag to only serve `welp set`.
+ExecStart=/usr/bin/welp daemon --wallpaper %h/Pictures/wallpaper.png
+ExecReload=/usr/bin/welp ping
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
