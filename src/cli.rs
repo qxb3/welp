@@ -42,6 +42,8 @@ PLANES
   per-output   each monitor cover-crops the wallpaper to itself (default)
   desktop      the wallpaper is one picture over the whole desktop, so content
                moves across the bezel seamlessly (slide/zoom/custom shaders)
+  transitions sweep the desktop in both planes, so a slide crosses the bezel and
+  reaches every monitor at the same moment either way; only the image differs
 
 ORIGINS (circle, ripple)
   center  top-left  top-right  bottom-left  bottom-right  random  cursor  X,Y

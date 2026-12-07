@@ -104,6 +104,7 @@ vec4 ww_to(vec2 duv);           // next wallpaper at a desktop position
 vec2 ww_picture(vec2 duv);      // desktop uv -> 0..1 over the picture (see below)
 vec4 ww_from_p(vec2 puv);       // previous wallpaper at a picture position
 vec4 ww_to_p(vec2 puv);         // next wallpaper at a picture position
+float ww_sweep(float p);        // desktop-wide progress, seen from this output
 float ww_dist(vec2 duv);        // 0 at u_origin, 1 at the farthest corner
 float ww_hash(vec2 p);          // stable 0..1 noise
 
@@ -118,9 +119,12 @@ too and do the right thing for whichever image plane is selected.
 A shader that *moves the picture* rather than drawing a shape over it should work in
 **picture space**: `ww_picture(v_uv)` is 0..1 over the image the plane chose, so 1.0
 is one panel width with `per-output` and the whole desktop with `desktop`, and
-`ww_from_p`/`ww_to_p` sample there. Shifting desktop uv instead moves a panel's
-picture by a fraction of the desktop width, runs it off the end of its own crop and
-clamps most of that screen to its edge column.
+`ww_from_p`/`ww_to_p` sample there. Drive the move with `ww_sweep(u_progress)` instead
+of `u_progress`: it is plain `u_progress` for a desktop-wide picture and a delayed,
+equally fast window on each `per-output` panel, so the moving edge sits at the same
+place on screen in both planes and a monitor only takes its turn once the sweep
+reaches it. Shifting desktop uv instead runs a panel's picture past the end of its own
+crop and clamps most of that screen to its edge column.
 
 A minimal example — `crossfade.frag`:
 
@@ -202,7 +206,7 @@ centre of the desktop.
 
 | plane | what you get |
 |---|---|
-| `per-output` (default) | each monitor cover-crops the wallpaper to itself; the transition shape still spans the desktop, and a scroll moves each screen's own picture by its own width |
+| `per-output` (default) | each monitor cover-crops the wallpaper to itself; transitions still sweep the desktop, so a slide crosses the bezel, and every monitor takes its turn, at the same moment as with one picture |
 | `desktop` | the wallpaper is one picture over the desktop bounding box, so during slide/zoom the content flows across the bezel with no seam |
 
 ```sh
