@@ -64,6 +64,13 @@ sudo install -Dm644 contrib/welp.1 /usr/local/share/man/man1/welp.1
 
 `cargo install welp` works too and puts the binary in `~/.cargo/bin`.
 
+> Build note: if your environment exports `CFLAGS` containing `-flto=auto`
+> (some distro makepkg defaults do), the bundled zstd C build can fail at
+> link time with undefined `ZSTD_*` symbols under `rust-lld`. Drop
+> `-flto=auto` from `CFLAGS` for the `welp` build (the AUR package does this
+> via `options=(!lto)`), or build with `--no-default-features` if you don't
+> need the Vulkan backend.
+
 Installing `contrib/welp.1` gives you `man welp`; it covers the commands, options,
 planes, origins, transitions and easings.
 
