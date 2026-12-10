@@ -41,9 +41,12 @@ files (see
 .B render
 below). Video needs ffmpeg/ffprobe on PATH at runtime.
 .TP
-.BI render " VIDEO -o OUT.wvid [--scale 0..1]"
+.BI render " VIDEO -o OUT.wvid [--scale 0..1] [--lossless]"
 Pre-render a video or GIF into a lightweight tile-delta NV12 container (changed
-64x64 tiles only, zstd-compressed). Playback of
+64x64 tiles only, zstd-compressed; by default the reconstruction is within
+4/255 per byte of the source, with
+.BI --lossless
+it is bit-identical, at a larger file size). Playback of
 .B .wvid
 files needs no ffmpeg process and costs a fraction of the CPU of live decoding,
 especially for mostly-static loops.

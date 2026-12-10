@@ -18,9 +18,10 @@ USAGE
   welp status                      show backend, outputs and current settings
   welp ping                        check that the daemon is alive
   welp stop                        shut the daemon down
-  welp render <VIDEO> -o <OUT.wvid> [--scale 0..1]
+  welp render <VIDEO> -o <OUT.wvid> [--scale 0..1] [--lossless]
                                    pre-render a video/gif to a lightweight
-                                   tile-based .wvid loop (no decode at playback)
+                                   tile-based .wvid loop (no decode at playback);
+                                   --lossless stores every changed byte (larger)
 
 DAEMON OPTIONS
   -b, --backend <auto|gl|vulkan|cpu>
@@ -72,7 +73,7 @@ enum Action {
     Daemon(DaemonConfig),
     Send(String),
     ListTransitions,
-    Render { input: PathBuf, output: PathBuf, scale: f32 },
+    Render { input: PathBuf, output: PathBuf, scale: f32, lossless: bool },
     Help,
     Version,
 }
@@ -118,8 +119,8 @@ pub fn main() -> i32 {
             list_transitions();
             0
         }
-        Ok(Action::Render { input, output, scale }) => {
-            match crate::anim::render(&input, &output, scale) {
+        Ok(Action::Render { input, output, scale, lossless }) => {
+            match crate::anim::render(&input, &output, scale, lossless) {
                 Ok(summary) => {
                     println!("{summary}");
                     0
@@ -206,6 +207,7 @@ fn parse_render(args: &[String]) -> Result<Action, String> {
     let mut input: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
     let mut scale: f32 = 1.0;
+    let mut lossless = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -217,6 +219,10 @@ fn parse_render(args: &[String]) -> Result<Action, String> {
                 scale = raw
                     .parse::<f32>()
                     .map_err(|_| format!("--scale '{raw}' is not a number"))?;
+            }
+            "--lossless" => {
+                lossless = true;
+                i += 1;
             }
             other if other.starts_with('-') => {
                 return Err(format!("unknown option '{other}' for render"));
@@ -231,7 +237,7 @@ fn parse_render(args: &[String]) -> Result<Action, String> {
     }
     let input = input.ok_or_else(|| "render needs an input video/gif".to_string())?;
     let output = output.ok_or_else(|| "render needs -o <output.wvid>".to_string())?;
-    Ok(Action::Render { input, output, scale })
+    Ok(Action::Render { input, output, scale, lossless })
 }
 
 fn parse_daemon(args: &[String]) -> Result<DaemonConfig, String> {
@@ -467,12 +473,13 @@ mod tests {
 
     #[test]
     fn render_command_parses() {
-        let a = parse(&args("render /tmp/in.mp4 -o /tmp/out.wvid --scale 0.5")).unwrap();
+        let a = parse(&args("render /tmp/in.mp4 -o /tmp/out.wvid --scale 0.5 --lossless")).unwrap();
         match a {
-            Action::Render { input, output, scale } => {
+            Action::Render { input, output, scale, lossless } => {
                 assert_eq!(input, PathBuf::from("/tmp/in.mp4"));
                 assert_eq!(output, PathBuf::from("/tmp/out.wvid"));
                 assert_eq!(scale, 0.5);
+                assert!(lossless);
             }
             _ => panic!("not a render action"),
         }

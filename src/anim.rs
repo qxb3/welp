@@ -829,56 +829,27 @@ const WVID_MAGIC: &[u8; 8] = b"WELPNV12";
 const WVID_VERSION: u32 = 2;
 const WVID_HEADER: u64 = 64;
 const WVID_TILE: u32 = 64;
-/// Mean per-byte absolute difference above which a tile counts as dirty.
-const TILE_DIRTY_THRESHOLD: f64 = 1.5;
-/// Fraction of bytes differing by >16 above which a tile counts as dirty.
-const TILE_DIRTY_FRACTION: f64 = 0.01;
-/// Fraction of bytes differing by >32 above which a tile counts as dirty.
-/// The >16 test alone misses bright slivers (a few pixels wide, e.g. a
-/// falling petal crossing a tile edge): too few bytes for the fraction or
-/// mean tests, but the stale bright pixels then linger as visible streak
-/// ghosts. A tiny high-contrast fraction catches them while still
-/// ignoring encoder noise, which rarely differs by >32 at all.
-const TILE_DIRTY_FRACTION_STRONG: f64 = 0.001;
-/// Fraction of bytes differing by >20 above which a tile counts as dirty.
-/// Catches moderate-contrast specks (snow, embers) a few bytes wide that
-/// the >32 fraction still misses at 0.1% of a 6144-byte tile (~6 bytes):
-/// two such bytes in a tile suffice here. On dark frames a stale speck
-/// differing by only ~25 levels is plainly visible, so the test is
-/// deliberately sensitive. Measured on a 4K animated loop it raises the
-/// dirty-tile count ~35% over the >32 test alone while taking
-/// moderate-contrast stale pixels from ~550/frame to ~0.
-const TILE_DIRTY_FRACTION_MID: f64 = 0.0002;
-/// Any single byte differing by more than this marks the tile dirty: a
-/// one-pixel sparkle is invisible to every fraction test.
-const TILE_DIRTY_ANY_STRONG: u32 = 48;
+/// Default encoder error bound: a tile is stored iff any byte differs
+/// from the stored reconstruction by more than this. The reconstruction
+/// therefore never differs from the source by more than this per byte —
+/// the earlier generation of fraction/mean thresholds let small features
+/// (petals crossing tile edges, snow specks on dark sky, slowly drifting
+/// smoke) sit stale at 10–60 levels for seconds, which reads as streak
+/// and block artifacts in playback even though zstd itself is lossless.
+const TILE_ERROR_BOUND: u8 = 4;
 
-/// Whether `raw` differs enough from the stored tile `praw` to be stored.
-/// Any one criterion marks the tile dirty; see the constants above.
-fn tile_dirty(raw: &[u8], praw: &[u8]) -> bool {
-    let (mut sum, mut big, mut mid, mut strong, mut huge) = (0u64, 0u64, 0u64, 0u64, 0u64);
-    for (a, b) in raw.iter().zip(praw) {
-        let d = u64::from(a.abs_diff(*b));
-        sum += d;
-        if d > 16 {
-            big += 1;
-        }
-        if d > 20 {
-            mid += 1;
-        }
-        if d > 32 {
-            strong += 1;
-        }
-        if d > u64::from(TILE_DIRTY_ANY_STRONG) {
-            huge += 1;
-        }
+/// Whether `raw` must be stored given the stored tile `praw`.
+/// Lossless mode (`--lossless`): any differing byte at all, making the
+/// decoded frames bit-identical to the source decode. Default mode: any
+/// byte differing by more than `TILE_ERROR_BOUND`.
+fn tile_dirty(raw: &[u8], praw: &[u8], lossless: bool) -> bool {
+    if lossless {
+        raw.iter().zip(praw).any(|(a, b)| a != b)
+    } else {
+        raw.iter()
+            .zip(praw)
+            .any(|(a, b)| a.abs_diff(*b) > TILE_ERROR_BOUND)
     }
-    let n = raw.len().max(1) as f64;
-    sum as f64 / n > TILE_DIRTY_THRESHOLD
-        || big as f64 / n > TILE_DIRTY_FRACTION
-        || strong as f64 / n > TILE_DIRTY_FRACTION_STRONG
-        || mid as f64 / n > TILE_DIRTY_FRACTION_MID
-        || huge > 0
 }
 
 fn looks_like_wvid(path: &Path) -> bool {
@@ -932,6 +903,7 @@ fn encode_wvid_frame(
     w: u32,
     h: u32,
     tile: u32,
+    lossless: bool,
 ) -> Vec<u8> {
     let tiles_x = w.div_ceil(tile);
     let tiles_y = h.div_ceil(tile);
@@ -942,7 +914,7 @@ fn encode_wvid_frame(
         for tx in 0..tiles_x {
             let raw = tile_raw(frame, w, h, tx, ty, tile);
             let praw = tile_raw(stored, w, h, tx, ty, tile);
-            if tile_dirty(&raw, &praw) {
+            if tile_dirty(&raw, &praw, lossless) {
                 let t = (ty * tiles_x + tx) as usize;
                 out[t / 8] |= 1 << (t % 8);
                 let comp = zstd::bulk::compress(&raw, 3).expect("zstd compress in-memory");
@@ -1248,7 +1220,7 @@ fn wvid_loop(
 /// Pre-render a video/gif into a `.wvid` file: display-size NV12 tiles,
 /// only changed tiles stored (zstd). Playback then needs no ffmpeg process
 /// and no per-frame decode — see `WvidSource`.
-pub fn render(input: &Path, output: &Path, scale: f32) -> Result<String, String> {
+pub fn render(input: &Path, output: &Path, scale: f32, lossless: bool) -> Result<String, String> {
     use std::io::{Seek, SeekFrom, Write};
     if !(scale > 0.0 && scale <= 1.0) {
         return Err("--scale must be in (0, 1]".to_string());
@@ -1298,7 +1270,7 @@ pub fn render(input: &Path, output: &Path, scale: f32) -> Result<String, String>
         let mut buf = vec![0u8; frame_bytes];
         let mut produced: u64 = 0;
         while reader.read_exact(&mut buf).is_ok() {
-            let payload = encode_wvid_frame(&buf, &mut stored, width, height, WVID_TILE);
+            let payload = encode_wvid_frame(&buf, &mut stored, width, height, WVID_TILE, lossless);
             let off = file
                 .stream_position()
                 .map_err(|e| format!("cannot write {}: {e}", output.display()))?;
@@ -1739,49 +1711,30 @@ mod tests {
     }
 
     #[test]
-    fn tile_dirty_catches_bright_slivers() {
-        // One full 64x64 tile's raw size; a 2px-wide bright sliver is
-        // ~128 changed bytes by >32 (~2% here, far less in a real tile —
-        // use a larger canvas so the fraction tests are the deciding ones).
-        let n = 1024 * 1024;
-        let base = vec![16u8; n];
-        // Identical and encoder-noise-sized changes stay clean.
-        assert!(!tile_dirty(&base, &base));
-        let mut noise = base.clone();
-        for b in noise.iter_mut().take(1000) {
-            *b = 24; // +8 everywhere on 0.1% of bytes: below every test
-        }
-        assert!(!tile_dirty(&noise, &base));
-        // Bright sliver: 0.2% of bytes jump by 200. Mean (~0.4) and the
-        // >16 fraction (0.2% < 1%) both pass, but >32 fraction (0.2% >
-        // 0.1%) must catch it — this was the streak-ghost artifact.
-        let mut sliver = base.clone();
-        for b in sliver.iter_mut().take(n / 500) {
-            *b = 216;
-        }
-        assert!(tile_dirty(&sliver, &base), "bright sliver must be dirty");
-        // One moderately strong pixel (diff 40: above >20/>32, below the
-        // any-byte >48 test, and far below every fraction) stays clean.
-        let mut speck = base.clone();
-        speck[0] = 56;
-        assert!(!tile_dirty(&speck, &base));
-        // A few hundred bytes differing by 24: mean and >16 fraction pass,
-        // the >20 fraction (>0.02%) alone catches them.
-        let mut mid = base.clone();
-        for b in mid.iter_mut().take(300) {
-            *b = 40;
-        }
-        assert!(tile_dirty(&mid, &base), "moderate speck field must be dirty");
-        // Any single byte differing by >48 is dirty on its own.
+    fn tile_dirty_bounds_error_and_lossless_is_exact() {
+        let base = vec![16u8; 4096];
+        // Identical tiles are clean in both modes.
+        assert!(!tile_dirty(&base, &base, false));
+        assert!(!tile_dirty(&base, &base, true));
+        // Within the default bound (+4): clean by default, dirty lossless.
+        let mut within = base.clone();
+        within[0] = 20;
+        assert!(!tile_dirty(&within, &base, false));
+        assert!(tile_dirty(&within, &base, true));
+        // Beyond the bound by one byte: dirty in both modes. This is the
+        // streak-ghost case — a few bright bytes in a mostly-equal tile.
+        let mut beyond = base.clone();
+        beyond[0] = 21;
+        assert!(tile_dirty(&beyond, &base, false));
+        assert!(tile_dirty(&beyond, &base, true));
         let mut hot = base.clone();
-        hot[0] = 216;
-        assert!(tile_dirty(&hot, &base), "single hot byte must be dirty");
-        // Broad subtle change still caught by the mean test.
-        let mut broad = base.clone();
-        for b in broad.iter_mut() {
-            *b = 20; // +4 everywhere: mean 4 > 1.5
-        }
-        assert!(tile_dirty(&broad, &base));
+        hot[123] = 216;
+        assert!(tile_dirty(&hot, &base, false));
+        // A +1 change deep in the tile is exact-mode-only dirty.
+        let mut tiny = base.clone();
+        tiny[4000] = 17;
+        assert!(!tile_dirty(&tiny, &base, false));
+        assert!(tile_dirty(&tiny, &base, true));
     }
 
     #[test]
@@ -1808,7 +1761,7 @@ mod tests {
             .unwrap();
         assert!(status.success(), "ffmpeg fixture generation failed");
         let wvid = dir.join("segments.wvid");
-        let summary = render(&segments, &wvid, 1.0).unwrap();
+        let summary = render(&segments, &wvid, 1.0, false).unwrap();
         assert!(summary.contains("20 frames"), "{summary}");
         let mut anim = Animation::open(&wvid, None, false).unwrap().expect("wvid animates");
         let f0 = wait_frame(&mut anim);
@@ -1835,7 +1788,7 @@ mod tests {
             .unwrap();
         assert!(status.success());
         let solid_wvid = dir.join("solid.wvid");
-        render(&solid, &solid_wvid, 1.0).unwrap();
+        render(&solid, &solid_wvid, 1.0, false).unwrap();
         let mut anim = Animation::open(&solid_wvid, None, false).unwrap().expect("static wvid opens");
         let _first = wait_frame(&mut anim);
         let dup = anim.frame_at(anim.start + Duration::from_millis(350)).unwrap();

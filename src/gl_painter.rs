@@ -649,24 +649,14 @@ impl GlPainter {
     /// Draw and present one output. When `dump` is set, the drawn frame is read back
     /// from the framebuffer and written as a PNG (a debugging aid for shader authors).
     pub fn paint(&mut self, key: usize, scene: &Scene, dump: Option<&Path>) -> Result<(), String> {
-        let to = self.texture_for(scene.to)?;
-        let from = match scene.from {
-            Some(p) => self.texture_for(p)?,
-            None => to.clone(),
-        };
-
         let Some(win) = self.windows.get(&key) else {
             return Err(format!("no EGL window for output {key}"));
         };
         let (egl_surface, width, height) = (win.egl_surface, win.width, win.height);
-        let params = self.draw_params(&from, &to, scene, width, height);
 
-        // Copy the program handle out so the painter stays mutable below.
-        let (program_id, locs) = {
-            let program = self.program_for(scene.transition)?;
-            (program.id, program.locs)
-        };
-
+        // Context current before any texture upload: texture_for issues GL
+        // calls that require a current context, and relying on whichever
+        // surface a previous paint left current is fragile.
         if self.current != Some(key) {
             self.egl
                 .make_current(
@@ -678,6 +668,19 @@ impl GlPainter {
                 .map_err(|e| format!("eglMakeCurrent failed: {e:?}"))?;
             self.current = Some(key);
         }
+
+        let to = self.texture_for(scene.to)?;
+        let from = match scene.from {
+            Some(p) => self.texture_for(p)?,
+            None => to.clone(),
+        };
+        let params = self.draw_params(&from, &to, scene, width, height);
+
+        // Copy the program handle out so the painter stays mutable below.
+        let (program_id, locs) = {
+            let program = self.program_for(scene.transition)?;
+            (program.id, program.locs)
+        };
 
         self.draw(program_id, &locs, &from, &to, scene, &params);
 
@@ -837,6 +840,10 @@ impl GlPainter {
     /// compares against `transition::blend_rows`.
     #[cfg(test)]
     fn paint_offscreen(&mut self, scene: &Scene) -> Result<Vec<u8>, String> {
+        self.egl
+            .make_current(self.display, None, None, Some(self.context))
+            .map_err(|e| format!("eglMakeCurrent(surfaceless) failed: {e:?}"))?;
+        self.current = None;
         let to = self.texture_for(scene.to)?;
         let from = match scene.from {
             Some(p) => self.texture_for(p)?,
@@ -848,10 +855,6 @@ impl GlPainter {
             let program = self.program_for(scene.transition)?;
             (program.id, program.locs)
         };
-        self.egl
-            .make_current(self.display, None, None, Some(self.context))
-            .map_err(|e| format!("eglMakeCurrent(surfaceless) failed: {e:?}"))?;
-        self.current = None;
 
         // SAFETY: the surfaceless context is current and every GL object
         // touched here is created and destroyed by this call.

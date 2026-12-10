@@ -140,25 +140,20 @@ frame buffer, initially all zero bytes.
 **Encoder model** (what "changed" means when writing): the encoder keeps
 a *stored reconstruction* canvas, initially zeros, and compares each
 source tile against the same tile in that canvas — not against the
-previous source frame. A tile is stored iff any of
-
-- mean absolute byte difference `> 1.5`, **or**
-- more than 1% of its bytes differ by more than 16, **or**
-- more than 0.1% of its bytes differ by more than 32, **or**
-- more than 0.02% of its bytes differ by more than 20, **or**
-- any single byte differs by more than 48.
-
-(The last three tests catch small features a few pixels wide — a petal
-crossing a tile edge, a snow speck on a dark sky — which are too few
-bytes for the first two tests but would otherwise linger as stale
-streak ghosts.)
+previous source frame. A tile is stored iff any byte differs from the
+stored canvas by more than **4** (the writer's error bound), so the
+reconstruction never differs from the source by more than 4/255 per
+byte. With `--lossless`, a tile is stored iff any byte differs at all
+and the reconstruction is bit-identical to the source decode.
 
 Stored tiles are then scattered into the stored canvas, so slow motion
-accumulates until it crosses the threshold and is stored as one update;
-sub-threshold changes are permanently dropped (the format is lossy in
-exactly this respect, by design). Resulting artifacts: slowly-moving
-fine detail may step or freeze until it accumulates enough difference,
-and per-frame encoder noise below the thresholds never reaches disk.
+accumulates until it crosses the bound and is stored as one update;
+sub-bound changes are dropped (the default mode is lossy in exactly
+this bounded respect, by design). Earlier threshold generations
+(mean/fraction tests) left small features — petals crossing tile
+edges, snow specks on dark sky, slowly drifting smoke — stale at
+10–60 levels for seconds, which reads as streak/block artifacts in
+playback; the per-byte bound exists to prevent that.
 
 ## Colour
 
