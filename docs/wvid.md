@@ -140,10 +140,15 @@ frame buffer, initially all zero bytes.
 **Encoder model** (what "changed" means when writing): the encoder keeps
 a *stored reconstruction* canvas, initially zeros, and compares each
 source tile against the same tile in that canvas — not against the
-previous source frame. A tile is stored iff either
+previous source frame. A tile is stored iff any of
 
 - mean absolute byte difference `> 1.5`, **or**
-- more than 1% of its bytes differ by more than 16.
+- more than 1% of its bytes differ by more than 16, **or**
+- more than 0.1% of its bytes differ by more than 32.
+
+(The third test catches bright slivers a few pixels wide — e.g. a petal
+crossing a tile edge — which are too few bytes for the first two tests
+but would otherwise linger as stale streak ghosts.)
 
 Stored tiles are then scattered into the stored canvas, so slow motion
 accumulates until it crosses the threshold and is stored as one update;

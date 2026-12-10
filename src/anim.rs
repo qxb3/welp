@@ -831,6 +831,35 @@ const WVID_HEADER: u64 = 64;
 const WVID_TILE: u32 = 64;
 /// Mean per-byte absolute difference above which a tile counts as dirty.
 const TILE_DIRTY_THRESHOLD: f64 = 1.5;
+/// Fraction of bytes differing by >16 above which a tile counts as dirty.
+const TILE_DIRTY_FRACTION: f64 = 0.01;
+/// Fraction of bytes differing by >32 above which a tile counts as dirty.
+/// The >16 test alone misses bright slivers (a few pixels wide, e.g. a
+/// falling petal crossing a tile edge): too few bytes for the fraction or
+/// mean tests, but the stale bright pixels then linger as visible streak
+/// ghosts. A tiny high-contrast fraction catches them while still
+/// ignoring encoder noise, which rarely differs by >32 at all.
+const TILE_DIRTY_FRACTION_STRONG: f64 = 0.001;
+
+/// Whether `raw` differs enough from the stored tile `praw` to be stored.
+/// Any one criterion marks the tile dirty; see the constants above.
+fn tile_dirty(raw: &[u8], praw: &[u8]) -> bool {
+    let (mut sum, mut big, mut strong) = (0u64, 0u64, 0u64);
+    for (a, b) in raw.iter().zip(praw) {
+        let d = u64::from(a.abs_diff(*b));
+        sum += d;
+        if d > 16 {
+            big += 1;
+        }
+        if d > 32 {
+            strong += 1;
+        }
+    }
+    let n = raw.len().max(1) as f64;
+    sum as f64 / n > TILE_DIRTY_THRESHOLD
+        || big as f64 / n > TILE_DIRTY_FRACTION
+        || strong as f64 / n > TILE_DIRTY_FRACTION_STRONG
+}
 
 fn looks_like_wvid(path: &Path) -> bool {
     let Ok(mut f) = std::fs::File::open(path) else { return false };
@@ -893,20 +922,7 @@ fn encode_wvid_frame(
         for tx in 0..tiles_x {
             let raw = tile_raw(frame, w, h, tx, ty, tile);
             let praw = tile_raw(stored, w, h, tx, ty, tile);
-            // Mean-only thresholds miss slow subtle motion (a thin moving
-            // edge changes few bytes by a lot); the fraction test catches
-            // it while ignoring encoder noise (rarely >1% of bytes by >16).
-            let (mut sum, mut big) = (0u64, 0u64);
-            for (a, b) in raw.iter().zip(&praw) {
-                let d = (*a as i32 - *b as i32).abs();
-                sum += d as u64;
-                if d > 16 {
-                    big += 1;
-                }
-            }
-            let n = raw.len().max(1) as f64;
-            let dirty = sum as f64 / n > TILE_DIRTY_THRESHOLD || big as f64 / n > 0.01;
-            if dirty {
+            if tile_dirty(&raw, &praw) {
                 let t = (ty * tiles_x + tx) as usize;
                 out[t / 8] |= 1 << (t % 8);
                 let comp = zstd::bulk::compress(&raw, 3).expect("zstd compress in-memory");
@@ -1693,6 +1709,42 @@ mod tests {
         // Neighbouring tile untouched (still zero).
         let neigh = tile_raw(&back, w, h, 0, 0, 64);
         assert!(neigh.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn tile_dirty_catches_bright_slivers() {
+        // One full 64x64 tile's raw size; a 2px-wide bright sliver is
+        // ~128 changed bytes by >32 (~2% here, far less in a real tile —
+        // use a larger canvas so the fraction tests are the deciding ones).
+        let n = 1024 * 1024;
+        let base = vec![16u8; n];
+        // Identical and encoder-noise-sized changes stay clean.
+        assert!(!tile_dirty(&base, &base));
+        let mut noise = base.clone();
+        for b in noise.iter_mut().take(1000) {
+            *b = 24; // +8 everywhere on 0.1% of bytes: below every test
+        }
+        assert!(!tile_dirty(&noise, &base));
+        // Bright sliver: 0.2% of bytes jump by 200. Mean (~0.4) and the
+        // >16 fraction (0.2% < 1%) both pass, but >32 fraction (0.2% >
+        // 0.1%) must catch it — this was the streak-ghost artifact.
+        let mut sliver = base.clone();
+        for b in sliver.iter_mut().take(n / 500) {
+            *b = 216;
+        }
+        assert!(tile_dirty(&sliver, &base), "bright sliver must be dirty");
+        // A handful of strong pixels (below 0.1%) still ignored.
+        let mut speck = base.clone();
+        for b in speck.iter_mut().take(10) {
+            *b = 216;
+        }
+        assert!(!tile_dirty(&speck, &base));
+        // Broad subtle change still caught by the mean test.
+        let mut broad = base.clone();
+        for b in broad.iter_mut() {
+            *b = 20; // +4 everywhere: mean 4 > 1.5
+        }
+        assert!(tile_dirty(&broad, &base));
     }
 
     #[test]
