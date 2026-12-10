@@ -133,6 +133,10 @@ struct Output {
     /// Per-path next allowed animation presentation time on this output
     /// (config.yaml fps cap); absent means due immediately.
     anim_due: HashMap<PathBuf, Instant>,
+    /// Last animation sequence actually presented on this output, per path.
+    /// Tick marking compares the live sequence against this so a frame
+    /// whose dirty signal raced the due check is not silently dropped.
+    presented_seq: HashMap<PathBuf, u64>,
     /// Next allowed transition repaint time on this output
     /// (config.yaml transition_fps cap).
     transition_due: Instant,

@@ -87,6 +87,16 @@ impl Daemon {
         let anim_interval = Duration::from_secs_f64(1.0 / self.effective_fps(&self.outputs[idx]));
         let trans_interval =
             Duration::from_secs_f64(1.0 / self.effective_transition_fps(&self.outputs[idx]));
+        let trans_capped = self.transition_capped(&self.outputs[idx]);
+        let presented_now: Vec<(PathBuf, u64)> = anim_paths
+            .iter()
+            .filter_map(|p| {
+                self.animations
+                    .get(p)
+                    .and_then(|a| a.last_seq())
+                    .map(|seq| (p.clone(), seq))
+            })
+            .collect();
         let out = &mut self.outputs[idx];
         if animating && out.callback_since.is_none() {
             out.surface.frame(&self.qh, OutputId(out.id));
@@ -95,8 +105,14 @@ impl Daemon {
         // Transition fps cap: repaint at most this often per output. The
         // frame callback above is already re-requested, so the next vsync
         // re-evaluates; mask progress is clock-based, so capping paints
-        // steps the mask instead of freezing it.
-        if animating && now < out.transition_due {
+        // steps the mask instead of freezing it. Skipped entirely when
+        // the cap is at/above refresh (gating then only phase-skips
+        // half the callbacks); a 2ms tolerance absorbs clock jitter
+        // when the cap is just below refresh.
+        if animating
+            && trans_capped
+            && now + Duration::from_millis(2) < out.transition_due
+        {
             return;
         }
         if dump.is_some() {
@@ -119,6 +135,9 @@ impl Daemon {
         out.needs_paint = false;
         for p in &anim_paths {
             out.anim_due.insert(p.clone(), now + anim_interval);
+        }
+        for (p, seq) in &presented_now {
+            out.presented_seq.insert(p.clone(), *seq);
         }
         if animating {
             out.transition_due = now + trans_interval;
@@ -162,23 +181,25 @@ impl Daemon {
         let now = Instant::now();
         // Animated wallpapers advance on their own clock even when nothing
         // else wakes the loop; repaint whichever outputs show a new frame.
-        let changed = self.advance_animations(now);
-        if !changed.is_empty() {
-            for out in &mut self.outputs {
-                let hit = |p: &Option<PathBuf>| {
-                    p.as_ref().map(|p| changed.contains(p)).unwrap_or(false)
+        // Push any newly decoded frames into the painters first.
+        let _ = self.advance_animations(now);
+        // Mark outputs whose presented sequence lags the live frame and
+        // whose animation slot is due. Keying off the sequence (not off
+        // advance's return value) matters: a frame presented into the
+        // live texture must not lose its dirty signal just because the
+        // due check raced it by a millisecond — that halved the
+        // presented rate whenever cap == source fps.
+        for out in &mut self.outputs {
+            for p_opt in [&out.displayed, &out.pending] {
+                let Some(p) = p_opt else { continue };
+                let Some(seq) = self.animations.get(p).and_then(|a| a.last_seq()) else {
+                    continue;
                 };
-                if hit(&out.displayed) || hit(&out.pending) {
-                    // Animation fps cap: only repaint when this output's
-                    // slot for a changed path is due.
-                    let due_ok = [&out.displayed, &out.pending]
-                        .into_iter()
-                        .flatten()
-                        .filter(|p| changed.contains(*p))
-                        .any(|p| out.anim_due.get(p).map(|t| now >= *t).unwrap_or(true));
-                    if due_ok {
-                        out.needs_paint = true;
-                    }
+                if out.presented_seq.get(p) == Some(&seq) {
+                    continue;
+                }
+                if out.anim_due.get(p).map(|t| now >= *t).unwrap_or(true) {
+                    out.needs_paint = true;
                 }
             }
         }
@@ -200,7 +221,9 @@ impl Daemon {
                         Some(since) => now.saturating_duration_since(since) > Duration::from_millis(50),
                         None => true,
                     };
-                    if (out.needs_paint || stalled) && now >= out.transition_due {
+                    let due_ok = !self.transition_capped(out)
+                        || now + Duration::from_millis(2) >= out.transition_due;
+                    if (out.needs_paint || stalled) && due_ok {
                         self.paint_output(idx);
                     }
                 }

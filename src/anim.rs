@@ -307,6 +307,12 @@ impl Animation {
         now + until_next
     }
 
+    /// Sequence of the most recently presented frame, if any. The daemon
+    /// compares this per output to decide repaint dirty-marking.
+    pub fn last_seq(&self) -> Option<u64> {
+        self.last_seq
+    }
+
     pub fn width(&self) -> u32 {
         self.source.width()
     }

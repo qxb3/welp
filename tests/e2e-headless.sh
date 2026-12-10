@@ -234,6 +234,8 @@ echo "$cols" | grep -qw blue && echo "$cols" | grep -qw lime \
 note "cpu mp4 paint_us median: $(paint_us_median "$WORK/cpu-frames.log") µs"
 gap=$(max_gap_after "$WORK/cpu-frames.log" "$mp4_off")
 [ "$gap" -lt 300 ] && ok "mp4 loop crossings have no freeze (max gap ${gap}ms)" || bad "mp4 loop freeze gap ${gap}ms"
+mdelta=$(( $(framelines "$WORK/cpu-frames.log") - mp4_off ))
+[ "$mdelta" -ge 40 ] && ok "mp4 paints at source rate by default ($mdelta frames since set)" || bad "mp4 paint rate collapsed ($mdelta frames since set)"
 
 # Pre-rendered .wvid: render the mp4 fixture offline, then play it back
 # with no ffmpeg process at all (tile decompress + upload only).
@@ -337,6 +339,7 @@ if start_daemon gl "$WORK/gl-frames.log"; then
     # (gif segments), and finish red.
     "$WELP_BIN" set "$WORK/anim.gif" --transition fade --duration 200 >/dev/null
     sleep 0.8
+    wipe_off=$(framelines "$WORK/gl-frames.log")
     "$WELP_BIN" set "$WORK/red.png" --transition wipe --duration 3000 >/dev/null
     rsamples=""
     for _ in 1 2 3 4 5; do
@@ -345,6 +348,8 @@ if start_daemon gl "$WORK/gl-frames.log"; then
       sleep 0.55
     done
     last_rgb=$(echo "$rsamples" | awk '{print $NF}')
+    wdelta=$(( $(framelines "$WORK/gl-frames.log") - wipe_off ))
+    [ "$wdelta" -ge 240 ] && ok "transition paints at display rate by default ($wdelta frames in ~2.8s)" || bad "transition paint rate collapsed ($wdelta frames)"
     if python3 -c "
 import sys
 vals=[tuple(map(int,v.split(','))) for v in sys.argv[1:]]
@@ -442,8 +447,8 @@ c1_1=$(count_label "$WORK/cfg-frames.log" HEADLESS-1)
 c2_1=$(count_label "$WORK/cfg-frames.log" HEADLESS-2)
 d1=$((c1_1-c1_0)); d2=$((c2_1-c2_0))
 echo "anim paints/2s: HEADLESS-1(cap2)=$d1 HEADLESS-2(cap10)=$d2"
-if [ "$d1" -le 9 ] && [ "$d2" -ge 8 ]; then
-  ok "per-output animation fps caps hold (H1<=9 in 2s, H2>=8 in 2s)"
+if [ "$d1" -le 9 ] && [ "$d2" -ge 14 ]; then
+  ok "per-output animation fps caps hold (H1<=9 in 2s, H2>=14 in 2s)"
 else
   bad "per-output animation fps caps violated (H1=$d1 H2=$d2)"
 fi

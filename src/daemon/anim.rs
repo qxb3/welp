@@ -142,6 +142,26 @@ impl Daemon {
         self.user_config.effective_transition_fps(&out.name, out.refresh_hz)
     }
 
+    /// Whether the transition cap actually limits this output. When the
+    /// cap is at or above the refresh rate, gating paints on our own
+    /// due clock only introduces callback-phase skips (judder) with no
+    /// saving — paint every callback instead.
+    pub(super) fn transition_capped(&self, out: &Output) -> bool {
+        if out.refresh_hz > 0 {
+            return self.effective_transition_fps(out) < out.refresh_hz as f64;
+        }
+        // Refresh unknown (headless/VM compositors report 0): only an
+        // explicitly configured cap limits. The 2ms epsilon in the call
+        // sites absorbs callback-phase jitter when cap ≈ callback rate.
+        self.user_config.transition_fps.is_some()
+            || self
+                .user_config
+                .outputs
+                .get(&out.name)
+                .and_then(|o| o.transition_fps)
+                .is_some()
+    }
+
     /// Poll timeout for the event loop: the transition safety net (30 ms)
     /// and the next animation frame, whichever comes first; `-1` (sleep
     /// until woken) only when neither is running — a still wallpaper still
@@ -194,6 +214,7 @@ impl Daemon {
         self.anim_failed.retain(|p| referenced(p));
         for out in &mut self.outputs {
             out.anim_due.retain(|p, _| self.animations.contains_key(p));
+            out.presented_seq.retain(|p, _| self.animations.contains_key(p));
         }
     }
 }

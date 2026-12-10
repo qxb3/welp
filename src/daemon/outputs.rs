@@ -55,6 +55,7 @@ impl Daemon {
             needs_paint: false,
             last_dump_bucket: -1,
             anim_due: HashMap::new(),
+            presented_seq: HashMap::new(),
             transition_due: Instant::now(),
         });
         self.log(&format!("output {id} added (registry {registry_name})"));
