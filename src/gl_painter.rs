@@ -122,7 +122,10 @@ pub struct GlPainter {
     /// as a new entry (reusing the previous entry's GL name, see texture_for).
     textures: HashMap<(PathBuf, u64), Rc<GpuTexture>>,
     /// Current decoded frame per animated path, pushed by the daemon.
-    live: HashMap<PathBuf, (u64, std::rc::Rc<crate::imageutil::Image>)>,
+    live: HashMap<PathBuf, (u64, std::sync::Arc<crate::imageutil::Image>)>,
+    /// Reusable row-flip buffer for live frames (avoids a full-frame
+    /// allocation + copy per animation frame).
+    flip_scratch: Vec<u8>,
     shaders: ShaderLibrary,
     current: Option<usize>,
     vertex_shader: glow::Shader,
@@ -247,6 +250,7 @@ impl GlPainter {
             programs: HashMap::new(),
             textures: HashMap::new(),
             live: HashMap::new(),
+            flip_scratch: Vec::new(),
             shaders,
             current: None,
             vertex_shader,
@@ -433,7 +437,7 @@ impl GlPainter {
         &mut self,
         path: &Path,
         seq: u64,
-        image: std::rc::Rc<crate::imageutil::Image>,
+        image: std::sync::Arc<crate::imageutil::Image>,
     ) {
         self.live.insert(path.to_path_buf(), (seq, image));
     }
@@ -448,45 +452,55 @@ impl GlPainter {
             return Ok(tex.clone());
         }
         if let Some(img) = live_img {
-            // GL textures start at the bottom-left, decoded images at the
-            // top-left: flip rows into texture order.
-            let flipped = imageutil::flipped(&img);
-            // Reuse the previous frame's texture object when one exists at
-            // the same size: one tex_image_2d re-upload replaces the pixels.
-            let old_key = self
-                .textures
-                .keys()
-                .find(|(p, s)| p == path && *s != seq)
-                .cloned();
-            if let Some(old_key) = old_key {
+            // Flip rows into GL order in a reusable scratch buffer (no
+            // full-frame allocation per animation frame).
+            let stride = img.width as usize * 4;
+            self.flip_scratch.clear();
+            self.flip_scratch.resize(img.rgba.len(), 0);
+            for y in 0..img.height as usize {
+                let src = (img.height as usize - 1 - y) * stride;
+                self.flip_scratch[y * stride..(y + 1) * stride]
+                    .copy_from_slice(&img.rgba[src..src + stride]);
+            }
+            // Ping-pong reuse: re-upload into the texture from two frames
+            // ago, not last frame's. Writing into a texture the previous
+            // draw is still sampling stalls on implicit sync (measured
+            // ~16 ms median paint at 1440p); tex_sub_image_2d into an
+            // idle texture of the same size avoids both the realloc of
+            // tex_image_2d and that stall.
+            let reuse_key = if seq >= 2 {
+                self.textures.keys().find(|(p, s)| p == path && *s == seq - 2).cloned()
+            } else {
+                None
+            };
+            if let Some(old_key) = reuse_key {
                 let old = self.textures[&old_key].clone();
-                if old.width == flipped.width && old.height == flipped.height {
+                if old.width == img.width && old.height == img.height {
                     // SAFETY: texture creation on our own context (the single
                     // context is current from init_gl onwards).
                     unsafe {
                         self.gl.bind_texture(glow::TEXTURE_2D, Some(old.id));
-                        self.gl.tex_image_2d(
+                        self.gl.tex_sub_image_2d(
                             glow::TEXTURE_2D,
                             0,
-                            glow::RGBA as i32,
-                            flipped.width as i32,
-                            flipped.height as i32,
                             0,
+                            0,
+                            img.width as i32,
+                            img.height as i32,
                             glow::RGBA,
                             glow::UNSIGNED_BYTE,
-                            glow::PixelUnpackData::Slice(Some(&flipped.rgba)),
+                            glow::PixelUnpackData::Slice(Some(&self.flip_scratch)),
                         );
                     }
                     self.textures.remove(&old_key);
                     self.textures.insert(key, old.clone());
                     return Ok(old);
                 }
-                // Size changed: drop the stale entry. Its GL name is deleted
-                // by trim_textures/destroy when unreferenced; if it is still
-                // referenced here the name leaks until then (rare path).
+                // Size changed: drop the stale entry (its GL name is
+                // deleted by trim_textures/destroy; rare path).
                 self.textures.remove(&old_key);
             }
-            let tex = Rc::new(self.upload_texture(&flipped)?);
+            let tex = Rc::new(self.upload_texture(img.width, img.height, &self.flip_scratch)?);
             self.textures.insert(key, tex.clone());
             return Ok(tex);
         }
@@ -497,12 +511,12 @@ impl GlPainter {
         // rows are converted straight into that order: v=0 is the bottom of the picture
         // and the result is upright.
         let img = imageutil::load_bottom_up(path)?;
-        let tex = Rc::new(self.upload_texture(&img)?);
+        let tex = Rc::new(self.upload_texture(img.width, img.height, &img.rgba)?);
         self.textures.insert(key, tex.clone());
         Ok(tex)
     }
 
-    fn upload_texture(&self, img: &crate::imageutil::Image) -> Result<GpuTexture, String> {
+    fn upload_texture(&self, width: u32, height: u32, rgba: &[u8]) -> Result<GpuTexture, String> {
         // SAFETY: texture creation on our own context.
         unsafe {
             let id = self.gl.create_texture().map_err(|e| e.to_string())?;
@@ -515,14 +529,14 @@ impl GlPainter {
                 glow::TEXTURE_2D,
                 0,
                 glow::RGBA as i32,
-                img.width as i32,
-                img.height as i32,
+                width as i32,
+                height as i32,
                 0,
                 glow::RGBA,
                 glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(Some(&img.rgba)),
+                glow::PixelUnpackData::Slice(Some(rgba)),
             );
-            Ok(GpuTexture { id, width: img.width, height: img.height })
+            Ok(GpuTexture { id, width, height })
         }
     }
 

@@ -14,7 +14,7 @@ impl VkPainter {
         &mut self,
         path: &Path,
         seq: u64,
-        image: Rc<crate::imageutil::Image>,
+        image: std::sync::Arc<crate::imageutil::Image>,
     ) {
         self.live.insert(path.to_path_buf(), (seq, image));
         self.collect_retired();
@@ -167,8 +167,25 @@ impl VkPainter {
         // SAFETY: module contract (see mod.rs) — every object touched
         // is owned by this painter and the device outlives it.
         unsafe {
-            let (staging, staging_memory) =
-                self.create_host_buffer(size, vk::BufferUsageFlags::TRANSFER_SRC)?;
+            // Reuse the staging buffer across frames (grow-only): a fresh
+            // vkAllocateMemory per video frame is a driver-level stall.
+            let (staging, staging_memory) = match self.staging_cache {
+                Some((buffer, memory, cap)) if cap >= size => (buffer, memory),
+                Some((buffer, memory, _)) => {
+                    self.device.destroy_buffer(buffer, None);
+                    self.device.free_memory(memory, None);
+                    let fresh =
+                        self.create_host_buffer(size, vk::BufferUsageFlags::TRANSFER_SRC)?;
+                    self.staging_cache = Some((fresh.0, fresh.1, size));
+                    fresh
+                }
+                None => {
+                    let fresh =
+                        self.create_host_buffer(size, vk::BufferUsageFlags::TRANSFER_SRC)?;
+                    self.staging_cache = Some((fresh.0, fresh.1, size));
+                    fresh
+                }
+            };
             let ptr = self
                 .device
                 .map_memory(staging_memory, 0, size, vk::MemoryMapFlags::empty())
@@ -224,8 +241,7 @@ impl VkPainter {
                     .dst_access_mask(vk::AccessFlags::SHADER_READ)],
             );
             self.one_shot_end(cmd)?;
-            self.device.destroy_buffer(staging, None);
-            self.device.free_memory(staging_memory, None);
+            // Staging buffer stays cached for the next frame.
             Ok(())
         }
     }

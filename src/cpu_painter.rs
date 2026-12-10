@@ -35,7 +35,7 @@ pub struct CpuPainter {
     originals: HashMap<PathBuf, Rc<Image>>,
     scaled: HashMap<ScaledKey, (Rc<Image>, u64)>,
     /// Current decoded frame per animated path, pushed by the daemon.
-    live: HashMap<PathBuf, (u64, Rc<Image>)>,
+    live: HashMap<PathBuf, (u64, std::sync::Arc<Image>)>,
     clock: u64,
     threads: usize,
     order: Order,
@@ -247,7 +247,7 @@ impl CpuPainter {
     }
 
     /// Push a decoded animation frame for `path`.
-    pub fn set_live_frame(&mut self, path: &Path, seq: u64, image: Rc<Image>) {
+    pub fn set_live_frame(&mut self, path: &Path, seq: u64, image: std::sync::Arc<Image>) {
         self.live.insert(path.to_path_buf(), (seq, image));
     }
 
@@ -265,8 +265,9 @@ impl CpuPainter {
         }
         let scaled: Rc<Image> = match live_img {
             // Animated frame at exactly the canvas size: no resize at all,
-            // the blend reads it directly (the per-frame hot path).
-            Some(img) if img.width == bw && img.height == bh => img,
+            // the blend reads it directly (the per-frame hot path). The
+            // Rc copy here is the frame clone into the scaled cache.
+            Some(img) if img.width == bw && img.height == bh => Rc::new((*img).clone()),
             Some(img) => Rc::new(imageutil::resize_cover(&img, bw, bh)),
             None => {
                 let original = self.original_for(path)?;

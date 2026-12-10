@@ -19,7 +19,7 @@
 //!   backends and `resolve` (must be a built-in) on CPU.
 
 use std::path::Path;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use wayland_client::protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface};
 #[cfg(feature = "vulkan")]
@@ -68,7 +68,7 @@ pub trait Painter {
     /// Push a newly decoded animation frame for `path`. The next paint of
     /// that path must show this frame; backends reuse the previous frame's
     /// texture storage when the size is unchanged.
-    fn set_live_frame(&mut self, path: &Path, seq: u64, image: Rc<Image>);
+    fn set_live_frame(&mut self, path: &Path, seq: u64, image: Arc<Image>);
     /// Check a transition can run on this backend, without drawing.
     fn validate_transition(&mut self, name: &str) -> Result<(), String>;
     /// Drop one output's surface/window (hot-unplug).
@@ -123,7 +123,7 @@ impl Painter for GlPainter {
         <GlPainter>::prepare(self, path)
     }
 
-    fn set_live_frame(&mut self, path: &Path, seq: u64, image: Rc<Image>) {
+    fn set_live_frame(&mut self, path: &Path, seq: u64, image: Arc<Image>) {
         <GlPainter>::set_live_frame(self, path, seq, image)
     }
 
@@ -191,7 +191,7 @@ impl Painter for VkPainter {
         <VkPainter>::prepare(self, path)
     }
 
-    fn set_live_frame(&mut self, path: &Path, seq: u64, image: Rc<Image>) {
+    fn set_live_frame(&mut self, path: &Path, seq: u64, image: Arc<Image>) {
         <VkPainter>::set_live_frame(self, path, seq, image)
     }
 
@@ -257,7 +257,7 @@ impl Painter for CpuPainter {
         <CpuPainter>::prepare(self, path, w, h)
     }
 
-    fn set_live_frame(&mut self, path: &Path, seq: u64, image: Rc<Image>) {
+    fn set_live_frame(&mut self, path: &Path, seq: u64, image: Arc<Image>) {
         <CpuPainter>::set_live_frame(self, path, seq, image)
     }
 

@@ -20,8 +20,8 @@
 
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::rc::Rc;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use image::AnimationDecoder;
@@ -44,6 +44,56 @@ pub fn is_animated(path: &Path) -> bool {
     }
 }
 
+/// Fit `w`×`h` inside `target` preserving aspect, never upscaling.
+/// `None` target (or already fitting) returns the size unchanged.
+fn fit_dims(w: u32, h: u32, target: Option<(u32, u32)>) -> (u32, u32) {
+    let Some((tw, th)) = target else { return (w, h) };
+    if w <= tw && h <= th {
+        return (w, h);
+    }
+    let scale = (tw as f64 / w as f64).min(th as f64 / h as f64);
+    (
+        ((w as f64 * scale).round() as u32).max(1),
+        ((h as f64 * scale).round() as u32).max(1),
+    )
+}
+
+/// Downscale a decoded GIF frame to fit `target` (see `fit_dims`); frames
+/// already inside the box pass through untouched (same Rc).
+fn fit_within(img: Arc<Image>, target: Option<(u32, u32)>) -> Arc<Image> {
+    let Some((tw, th)) = target else { return img };
+    let (w, h) = fit_dims(img.width, img.height, target);
+    if (w, h) == (img.width, img.height) {
+        return img;
+    }
+    let Some(src) = image::RgbaImage::from_raw(img.width, img.height, img.rgba.clone()) else {
+        return img;
+    };
+    let resized = image::DynamicImage::ImageRgba8(src)
+        .resize(tw, th, image::imageops::FilterType::Triangle)
+        .to_rgba8();
+    Arc::new(Image {
+        width: resized.width(),
+        height: resized.height(),
+        rgba: resized.into_raw(),
+    })
+}
+
+/// Frame duration to actually animate at: stills (attached pictures,
+/// single-frame clips) get a day-long frame so they paint once and never
+/// wake the loop; absurd rates (>240 fps, a common muxer lie for cover
+/// art) clamp to 240.
+fn effective_frame_dur(rate: Option<Duration>, still: bool) -> Duration {
+    if still {
+        return Duration::from_secs(86_400);
+    }
+    match rate {
+        Some(d) if d.as_secs_f64() < 1.0 / 240.0 => Duration::from_secs_f64(1.0 / 240.0),
+        Some(d) => d,
+        None => Duration::from_secs_f64(1.0 / 30.0),
+    }
+}
+
 fn is_gif(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -61,8 +111,10 @@ pub struct Animation {
 impl Animation {
     /// Open the file at `path`. `Ok(None)` means "not actually animated"
     /// (single-frame GIF) and the caller should treat it as a still.
-    pub fn open(path: &Path) -> Result<Option<Animation>, String> {
-        Ok(Source::open(path)?.map(|source| Animation {
+    /// `target` caps the decoded frame size at the desktop's pixel size:
+    /// a 4K60 clip decodes (and uploads) at display size, not source size.
+    pub fn open(path: &Path, target: Option<(u32, u32)>) -> Result<Option<Animation>, String> {
+        Ok(Source::open(path, target)?.map(|source| Animation {
             source,
             start: Instant::now(),
             last_seq: None,
@@ -70,15 +122,37 @@ impl Animation {
     }
 
     /// The frame due at `now`, if it is newer than the last one returned.
-    pub fn frame_at(&mut self, now: Instant) -> Result<Option<(u64, Rc<Image>)>, String> {
-        let elapsed = now.saturating_duration_since(self.start);
-        let (seq, _, _) = self.source.timing(elapsed);
-        if self.last_seq == Some(seq) {
-            return Ok(None);
+    ///
+    /// GIF follows its authored timeline exactly. Video is decoder-driven:
+    /// whatever the newest decoded frame is gets presented and the clock
+    /// rebases to it, so a decoder slower than realtime (4K60 software
+    /// h264 manages ~40% here) plays at decode pace with frames dropped
+    /// by the capacity-1 channel — never accumulating catch-up debt.
+    pub fn frame_at(&mut self, now: Instant) -> Result<Option<(u64, Arc<Image>)>, String> {
+        match &mut self.source {
+            Source::Video(v) => {
+                let latest = v.try_recv_latest()?;
+                match latest {
+                    Some((seq, image)) if self.last_seq != Some(seq) => {
+                        let dur = v.frame_dur.mul_f64(seq as f64);
+                        self.start = now.checked_sub(dur).unwrap_or(self.start);
+                        self.last_seq = Some(seq);
+                        Ok(Some((seq, image)))
+                    }
+                    _ => Ok(None),
+                }
+            }
+            Source::Gif(g) => {
+                let elapsed = now.saturating_duration_since(self.start);
+                let (seq, _, _) = g.timing(elapsed);
+                if self.last_seq == Some(seq) {
+                    return Ok(None);
+                }
+                let image = g.frame_for_seq(seq)?;
+                self.last_seq = Some(seq);
+                Ok(Some((seq, image)))
+            }
         }
-        let image = self.source.frame_for_seq(seq)?;
-        self.last_seq = Some(seq);
-        Ok(Some((seq, image)))
     }
 
     /// When the next frame boundary falls, for the daemon's poll timeout.
@@ -103,11 +177,11 @@ enum Source {
 }
 
 impl Source {
-    fn open(path: &Path) -> Result<Option<Source>, String> {
+    fn open(path: &Path, target: Option<(u32, u32)>) -> Result<Option<Source>, String> {
         if is_gif(path) {
-            Ok(GifSource::open(path)?.map(Source::Gif))
+            Ok(GifSource::open(path, target)?.map(Source::Gif))
         } else {
-            Ok(Some(Source::Video(VideoSource::open(path)?)))
+            Ok(Some(Source::Video(VideoSource::open(path, target)?)))
         }
     }
 
@@ -119,13 +193,6 @@ impl Source {
         match self {
             Source::Gif(g) => g.timing(elapsed),
             Source::Video(v) => v.timing(elapsed),
-        }
-    }
-
-    fn frame_for_seq(&mut self, seq: u64) -> Result<Rc<Image>, String> {
-        match self {
-            Source::Gif(g) => g.frame_for_seq(seq),
-            Source::Video(v) => v.frame_for_seq(seq),
         }
     }
 
@@ -155,7 +222,8 @@ struct GifSource {
     delays: Vec<Duration>,
     total: Duration,
     /// Preloaded frames; `None` entries in streaming mode.
-    frames: Vec<Option<Rc<Image>>>,
+    frames: Vec<Option<Arc<Image>>>,
+    target: Option<(u32, u32)>,
     stream: Option<image::Frames<'static>>,
     stream_next_seq: u64,
 }
@@ -173,9 +241,9 @@ fn gif_frames(path: &Path) -> Result<GifFrames, String> {
 }
 
 impl GifSource {
-    fn open(path: &Path) -> Result<Option<GifSource>, String> {
+    fn open(path: &Path, target: Option<(u32, u32)>) -> Result<Option<GifSource>, String> {
         let mut delays: Vec<Duration> = Vec::new();
-        let mut frames: Vec<Option<Rc<Image>>> = Vec::new();
+        let mut frames: Vec<Option<Arc<Image>>> = Vec::new();
         let mut decoded_bytes: u64 = 0;
         let mut preloaded = true;
         for frame in gif_frames(path)? {
@@ -193,11 +261,14 @@ impl GifSource {
                     frames.fill(None);
                     frames.push(None);
                 } else {
-                    frames.push(Some(Rc::new(Image {
-                        width: buffer.width(),
-                        height: buffer.height(),
-                        rgba: buffer.as_raw().clone(),
-                    })));
+                    frames.push(Some(fit_within(
+                        Arc::new(Image {
+                            width: buffer.width(),
+                            height: buffer.height(),
+                            rgba: buffer.as_raw().clone(),
+                        }),
+                        target,
+                    )));
                 }
             } else {
                 frames.push(None);
@@ -227,6 +298,7 @@ impl GifSource {
             delays,
             total,
             frames,
+            target,
             stream: if preloaded { None } else { Some(gif_frames(path)?) },
             stream_next_seq: 0,
         }))
@@ -250,7 +322,7 @@ impl GifSource {
         ((pass * n as u128) as u64, 0, self.delays[0])
     }
 
-    fn frame_for_seq(&mut self, seq: u64) -> Result<Rc<Image>, String> {
+    fn frame_for_seq(&mut self, seq: u64) -> Result<Arc<Image>, String> {
         let idx = (seq % self.delays.len() as u64) as usize;
         if let Some(img) = &self.frames[idx] {
             return Ok(img.clone());
@@ -272,11 +344,14 @@ impl GifSource {
                 Some(Some(Ok(frame))) => {
                     if self.stream_next_seq == seq {
                         let buffer = frame.buffer();
-                        let img = Rc::new(Image {
-                            width: buffer.width(),
-                            height: buffer.height(),
-                            rgba: buffer.as_raw().clone(),
-                        });
+                        let img = fit_within(
+                            Arc::new(Image {
+                                width: buffer.width(),
+                                height: buffer.height(),
+                                rgba: buffer.as_raw().clone(),
+                            }),
+                            self.target,
+                        );
                         self.stream_next_seq += 1;
                         return Ok(img);
                     }
@@ -300,35 +375,38 @@ impl GifSource {
 // ---------------------------------------------------------------------------
 
 struct VideoSource {
-    path: PathBuf,
+    /// Output (scaled) dimensions: what ffmpeg emits and frames measure.
     width: u32,
     height: u32,
     frame_dur: Duration,
-    child: Option<Child>,
-    reader: Option<BufReader<std::process::ChildStdout>>,
-    /// Absolute sequence number of the decoder's current frame position.
-    base_seq: u64,
-    /// Frames already consumed in the current ffmpeg pass.
-    pos_in_pass: u64,
-    restarts_without_read: usize,
+    /// Latest decoded frame from the decoder thread (capacity 1: the
+    /// channel itself is the frame-dropper when display is slower).
+    rx: std::sync::mpsc::Receiver<(u64, Arc<Image>)>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
 }
 
 const FFMPEG_HINT: &str =
     "video wallpapers need ffmpeg/ffprobe in PATH (install the ffmpeg package)";
 
 impl VideoSource {
-    fn open(path: &Path) -> Result<VideoSource, String> {
-        let (width, height, frame_dur) = probe(path)?;
+    fn open(path: &Path, target: Option<(u32, u32)>) -> Result<VideoSource, String> {
+        let (src_width, src_height, frame_dur) = probe(path)?;
+        let (width, height) = fit_dims(src_width, src_height, target);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        let thread_path = path.to_path_buf();
+        let handle = std::thread::spawn(move || {
+            decode_loop(thread_path, width, height, src_width, src_height, thread_stop, tx)
+        });
         Ok(VideoSource {
-            path: path.to_path_buf(),
             width,
             height,
             frame_dur,
-            child: None,
-            reader: None,
-            base_seq: 0,
-            pos_in_pass: 0,
-            restarts_without_read: 0,
+            rx,
+            stop,
+            handle: Some(handle),
         })
     }
 
@@ -339,96 +417,101 @@ impl VideoSource {
         (idx as u64, 0, until)
     }
 
-    fn spawn(&mut self) -> Result<(), String> {
-        self.kill_child();
-        let mut child = Command::new("ffmpeg")
-            .args(["-v", "error", "-i"])
-            .arg(&self.path)
-            .args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("cannot start ffmpeg: {e}; {FFMPEG_HINT}"))?;
-        let stdout = child.stdout.take().expect("stdout was piped");
-        self.reader = Some(BufReader::new(stdout));
-        self.child = Some(child);
-        self.pos_in_pass = 0;
-        Ok(())
-    }
-
-    fn kill_child(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        self.reader = None;
-    }
-
-    /// Read exactly one frame's worth of RGBA; `false` at end of stream.
-    fn read_frame_into(&mut self, buf: &mut [u8]) -> bool {
-        match self.reader.as_mut() {
-            Some(reader) => match reader.read_exact(buf) {
-                Ok(()) => {
-                    self.pos_in_pass += 1;
-                    self.restarts_without_read = 0;
-                    true
-                }
-                Err(_) => false,
-            },
-            None => false,
-        }
-    }
-
-    fn frame_for_seq(&mut self, seq: u64) -> Result<Rc<Image>, String> {
-        let frame_bytes = self.width as usize * self.height as usize * 4;
-        let mut buf = vec![0u8; frame_bytes];
+    /// The newest frame the decoder thread has produced, if any. Never
+    /// blocks: a slow decoder (4K60 software h264 runs at ~40% of realtime
+    /// here) degrades to fewer presented frames, not a wedged event loop.
+    fn try_recv_latest(&mut self) -> Result<Option<(u64, Arc<Image>)>, String> {
+        let mut latest = None;
         loop {
-            if self.reader.is_none() || seq < self.base_seq {
-                self.base_seq = seq;
-                self.spawn()?;
-            }
-            let rel = seq - self.base_seq;
-            if self.pos_in_pass > rel {
-                // Asked for a frame behind the decoder: restart at `seq`.
-                self.base_seq = seq;
-                self.spawn()?;
-                continue;
-            }
-            let ok = if self.pos_in_pass == rel {
-                if self.read_frame_into(&mut buf) {
-                    return Ok(Rc::new(Image {
-                        width: self.width,
-                        height: self.height,
-                        rgba: buf,
-                    }));
+            match self.rx.try_recv() {
+                Ok(item) => latest = Some(item),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return Err(format!("ffmpeg exited while decoding video; {FFMPEG_HINT}"))
                 }
-                false
-            } else {
-                // Skip forward, discarding.
-                self.read_frame_into(&mut buf)
-            };
-            if !ok {
-                // End of this ffmpeg pass: loop. `base_seq` advances by the
-                // frames the pass actually produced, keeping sequences
-                // monotonic across loops without quadratic re-skipping.
-                self.restarts_without_read += 1;
-                if self.restarts_without_read > 2 {
-                    return Err(format!(
-                        "no decodable video frames in {}",
-                        self.path.display()
-                    ));
-                }
-                self.base_seq += self.pos_in_pass;
-                self.spawn()?;
             }
         }
+        Ok(latest)
     }
 }
 
 impl Drop for VideoSource {
     fn drop(&mut self) {
-        self.kill_child();
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Decoder thread body: sequential ffmpeg passes, one frame at a time into
+/// a capacity-1 channel (blocking send = backpressure). Loops the file by
+/// respawning ffmpeg at EOF; sequences keep counting across loops.
+#[allow(clippy::too_many_arguments)]
+fn decode_loop(
+    path: PathBuf,
+    width: u32,
+    height: u32,
+    src_width: u32,
+    src_height: u32,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    tx: std::sync::mpsc::SyncSender<(u64, Arc<Image>)>,
+) {
+    use std::sync::atomic::Ordering;
+    let frame_bytes = width as usize * height as usize * 4;
+    let mut seq: u64 = 0;
+    while !stop.load(Ordering::Relaxed) {
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-v", "error", "-i"])
+            .arg(&path)
+            .args(["-map", "0:v:0", "-an"]);
+        if (width, height) != (src_width, src_height) {
+            cmd.args(["-vf", &format!("scale={width}:{height}")]);
+        }
+        cmd.args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"]);
+        let mut child = match cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let mut reader = BufReader::new(child.stdout.take().expect("stdout was piped"));
+        let mut buf = vec![0u8; frame_bytes];
+        while !stop.load(Ordering::Relaxed) {
+            match reader.read_exact(&mut buf) {
+                Ok(()) => {}
+                Err(_) => break,
+            }
+            let image = Arc::new(Image {
+                width,
+                height,
+                rgba: std::mem::replace(&mut buf, vec![0u8; frame_bytes]),
+            });
+            let mut pending = (seq, image);
+            let mut sent = false;
+            while !stop.load(Ordering::Relaxed) {
+                match tx.try_send(pending) {
+                    Ok(()) => {
+                        sent = true;
+                        break;
+                    }
+                    Err(std::sync::mpsc::TrySendError::Full(item)) => {
+                        pending = item;
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
+                }
+            }
+            if !sent {
+                break;
+            }
+            seq += 1;
+        }
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -441,7 +524,9 @@ fn probe(path: &Path) -> Result<(u32, u32, Duration), String> {
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=width,height,avg_frame_rate,r_frame_rate",
+            "stream=width,height,avg_frame_rate,r_frame_rate,nb_frames",
+            "-show_entries",
+            "stream_disposition=attached_pic",
             "-of",
             "json",
         ])
@@ -467,13 +552,23 @@ fn probe(path: &Path) -> Result<(u32, u32, Duration), String> {
     if width == 0 || height == 0 {
         return Err(format!("no video picture size in {}", path.display()));
     }
-    let mut frame_dur = Duration::from_secs_f64(1.0 / 30.0);
+    let mut rate = None;
     for key in ["avg_frame_rate", "r_frame_rate"] {
         if let Some(d) = stream.get(key).and_then(|v| v.as_str()).and_then(parse_rate) {
-            frame_dur = d;
+            rate = Some(d);
             break;
         }
     }
+    // Cover art and single-frame clips must not animate: they paint once
+    // and then never wake the loop (see effective_frame_dur).
+    let attached_pic = stream
+        .get("disposition")
+        .and_then(|d| d.get("attached_pic"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        == 1;
+    let single_frame = stream.get("nb_frames").and_then(|v| v.as_str()) == Some("1");
+    let frame_dur = effective_frame_dur(rate, attached_pic || single_frame);
     Ok((width, height, frame_dur))
 }
 
@@ -515,6 +610,7 @@ mod tests {
             ],
             total: Duration::from_millis(400),
             frames: vec![None, None, None],
+            target: None,
             stream: None,
             stream_next_seq: 0,
         };
@@ -531,15 +627,12 @@ mod tests {
     #[test]
     fn video_timing_is_constant_fps() {
         let v = VideoSource {
-            path: PathBuf::from("x.mp4"),
             width: 2,
             height: 2,
             frame_dur: Duration::from_millis(40),
-            child: None,
-            reader: None,
-            base_seq: 0,
-            pos_in_pass: 0,
-            restarts_without_read: 0,
+            rx: std::sync::mpsc::sync_channel(1).1,
+            stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            handle: None,
         };
         assert_eq!(v.timing(Duration::ZERO), (0, 0, Duration::from_millis(40)));
         assert_eq!(v.timing(Duration::from_millis(95)), (2, 0, Duration::from_millis(25)));
@@ -570,7 +663,7 @@ mod tests {
             encoder.encode_frame(solid_frame(8, 8, [255, 0, 0, 255], 100)).unwrap();
             encoder.encode_frame(solid_frame(8, 8, [0, 0, 255, 255], 100)).unwrap();
         }
-        let mut anim = Animation::open(&path).unwrap().expect("two-frame gif is animated");
+        let mut anim = Animation::open(&path, None).unwrap().expect("two-frame gif is animated");
         let f0 = anim.frame_at(Instant::now()).unwrap().expect("first frame");
         assert_eq!(f0.1.pixel(0, 0), [255, 0, 0, 255]);
         // Same instant again: no new frame.
@@ -601,8 +694,20 @@ mod tests {
             let mut encoder = image::codecs::gif::GifEncoder::new(file);
             encoder.encode_frame(solid_frame(4, 4, [0, 255, 0, 255], 100)).unwrap();
         }
-        assert!(Animation::open(&path).unwrap().is_none());
+        assert!(Animation::open(&path, None).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Poll `frame_at` until a frame arrives (video decodes on a thread).
+    fn wait_frame(anim: &mut Animation) -> (u64, Arc<Image>) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(f) = anim.frame_at(Instant::now()).expect("frame_at") {
+                return f;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for a frame");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
@@ -622,19 +727,117 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "ffmpeg fixture generation failed");
-        let mut anim = Animation::open(&path).unwrap().expect("mp4 is animated");
+        let mut anim = Animation::open(&path, None).unwrap().expect("mp4 is animated");
         assert_eq!((anim.width(), anim.height()), (16, 16));
-        let f0 = anim.frame_at(anim.start).unwrap().expect("first frame");
+        let f0 = wait_frame(&mut anim);
+        assert_eq!(f0.0, 0);
         let px = f0.1.pixel(8, 8);
         assert!(px[0] > 200 && px[1] < 80 && px[2] < 80, "expected red, got {px:?}");
-        // 600 ms in: the 500 ms clip has looped; still red, newer sequence.
-        let f1 = anim
-            .frame_at(anim.start + Duration::from_millis(600))
-            .unwrap()
-            .expect("looped frame");
-        let px = f1.1.pixel(8, 8);
+        // Consume until past the 5-frame clip: the decoder looped.
+        let mut f = f0;
+        while f.0 < 6 {
+            f = wait_frame(&mut anim);
+        }
+        let px = f.1.pixel(8, 8);
         assert!(px[0] > 200 && px[1] < 80 && px[2] < 80, "expected red after loop, got {px:?}");
-        assert!(f1.0 > f0.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn fit_dims_never_upscales_and_preserves_aspect() {
+        assert_eq!(fit_dims(3840, 2160, None), (3840, 2160));
+        assert_eq!(fit_dims(3840, 2160, Some((1920, 1080))), (1920, 1080));
+        assert_eq!(fit_dims(320, 180, Some((1920, 1080))), (320, 180));
+        // Box is wider than tall relative to the source: height binds.
+        assert_eq!(fit_dims(3840, 2160, Some((2560, 720))), (1280, 720));
+    }
+
+    #[test]
+    fn effective_frame_dur_clamps_rates_and_stills() {
+        assert_eq!(
+            effective_frame_dur(Some(Duration::from_millis(0)), false),
+            Duration::from_secs_f64(1.0 / 240.0)
+        );
+        assert_eq!(
+            effective_frame_dur(Some(Duration::from_millis(16)), false),
+            Duration::from_millis(16)
+        );
+        assert_eq!(effective_frame_dur(None, false), Duration::from_secs_f64(1.0 / 30.0));
+        assert_eq!(
+            effective_frame_dur(Some(Duration::from_millis(16)), true),
+            Duration::from_secs(86_400)
+        );
+    }
+
+    #[test]
+    fn mp4_decodes_through_segments() {
+        if Command::new("ffmpeg").arg("-version").output().is_err() {
+            eprintln!("skipping mp4 segments test: ffmpeg unavailable");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("welp-anim-seek-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("segments.mp4");
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y", "-v", "error",
+                "-f", "lavfi", "-i", "color=c=red:s=64x64:r=10:d=1",
+                "-f", "lavfi", "-i", "color=c=blue:s=64x64:r=10:d=1",
+                "-filter_complex", "[0][1]concat=n=2:v=1:a=0,format=yuv420p",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            ])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "ffmpeg fixture generation failed");
+        let mut anim = Animation::open(&path, None).unwrap().expect("mp4 is animated");
+        let f0 = wait_frame(&mut anim);
+        assert!(f0.1.pixel(32, 32)[0] > 200, "expected red first, got {:?}", f0.1.pixel(32, 32));
+        // Consume through the red segment into the blue one (seq >= 15):
+        // the decoder thread runs ahead and drops frames the channel
+        // cannot hold, so this must arrive promptly, not after stepping
+        // through every frame synchronously.
+        let mut f = f0;
+        while f.0 < 15 {
+            f = wait_frame(&mut anim);
+        }
+        assert!(f.1.pixel(32, 32)[2] > 200, "expected blue at seq {}, got {:?}", f.0, f.1.pixel(32, 32));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn attached_pic_mp4_is_a_still_not_an_animation_clock() {
+        if Command::new("ffmpeg").arg("-version").output().is_err() {
+            eprintln!("skipping attached-pic test: ffmpeg unavailable");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("welp-anim-cover-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cover.mp4");
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y", "-v", "error",
+                "-f", "lavfi", "-i", "sine=frequency=440:d=2",
+                "-f", "lavfi", "-i", "color=c=red:s=64x64:d=0.04:r=25",
+                "-map", "1:v", "-map", "0:a", "-frames:v", "1",
+                "-c:v", "mjpeg", "-c:a", "aac", "-disposition:v", "attached_pic",
+            ])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "ffmpeg fixture generation failed");
+        let mut anim = Animation::open(&path, None).unwrap().expect("cover mp4 opens");
+        let f0 = wait_frame(&mut anim);
+        assert!(f0.1.pixel(32, 32)[0] > 200, "expected red cover, got {:?}", f0.1.pixel(32, 32));
+        // No second frame boundary for a day: it must never wake the loop.
+        // (The decoder thread may re-send the same picture at seq 1+ after
+        // its ffmpeg pass ends; the deadline is what keeps the daemon
+        // from ever asking.)
+        let deadline = anim.next_deadline(anim.start);
+        assert!(
+            deadline.saturating_duration_since(anim.start) > Duration::from_secs(3600),
+            "still deadline too close: {deadline:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
 }

@@ -127,9 +127,12 @@ pub struct VkPainter {
     /// sources use their live sequence (reused in place, see texture.rs).
     textures: HashMap<(PathBuf, u64), Rc<Texture>>,
     /// Current decoded frame per animated path, pushed by the daemon.
-    live: HashMap<PathBuf, (u64, Rc<crate::imageutil::Image>)>,
+    live: HashMap<PathBuf, (u64, std::sync::Arc<crate::imageutil::Image>)>,
     /// Size-changed textures awaiting an idle device before destruction.
     retired: Vec<Rc<Texture>>,
+    /// Reused staging buffer for frame uploads: (buffer, memory, capacity).
+    /// Allocating host memory per video frame is a measurable stall.
+    staging_cache: Option<(vk::Buffer, vk::DeviceMemory, u64)>,
     windows: HashMap<usize, Window>,
     info: String,
 }
@@ -370,6 +373,7 @@ impl VkPainter {
             textures: HashMap::new(),
             live: HashMap::new(),
             retired: Vec::new(),
+            staging_cache: None,
             windows: HashMap::new(),
             info: format!("Vulkan / {gpu_name}"),
         })
@@ -401,6 +405,10 @@ impl VkPainter {
                 .collect();
             for texture in textures.drain(..) {
                 self.destroy_texture(texture);
+            }
+            if let Some((buffer, memory, _)) = self.staging_cache.take() {
+                self.device.destroy_buffer(buffer, None);
+                self.device.free_memory(memory, None);
             }
             self.device.destroy_sampler(self.sampler, None);
             self.device.destroy_descriptor_pool(self.desc_pool, None);

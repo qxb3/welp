@@ -33,12 +33,38 @@ impl Daemon {
         if !crate::anim::is_animated(path) {
             return Ok(false);
         }
-        let Some(mut anim) = crate::anim::Animation::open(path)? else {
+        // Decode at display size: a 4K60 clip scaled to the desktop box
+        // costs a quarter of the pipe/upload traffic of its native frames.
+        let max_scale = self
+            .outputs
+            .iter()
+            .map(|o| o.scale.max(1) as f32)
+            .reduce(f32::max)
+            .unwrap_or(1.0);
+        let target = (
+            (self.desktop.0 * max_scale).round().max(1.0) as u32,
+            (self.desktop.1 * max_scale).round().max(1.0) as u32,
+        );
+        let Some(mut anim) = crate::anim::Animation::open(path, Some(target))? else {
             return Ok(false);
         };
-        if let Some((seq, image)) = anim.frame_at(Instant::now())? {
-            self.painter.set_live_frame(path, seq, image);
-        }
+        // Video decodes on a thread: wait (bounded) for its first frame so
+        // `prepare` uploads a real picture instead of trying to decode the
+        // container as a still. GIFs return immediately.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let first = loop {
+            if let Some(frame) = anim.frame_at(Instant::now())? {
+                break frame;
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "timed out waiting for the first frame of {}",
+                    path.display()
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        self.painter.set_live_frame(path, first.0, first.1);
         self.animations.insert(path.to_path_buf(), anim);
         Ok(true)
     }
