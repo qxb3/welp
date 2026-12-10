@@ -101,11 +101,101 @@ fn is_gif(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Colour-conversion parameters for NV12 frames, from ffprobe metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct YuvMatrix {
+    pub bt709: bool,
+    pub full_range: bool,
+}
+
+/// One decoded animation frame, in whichever format the source produced.
+/// GIFs (and video when opted out) are RGBA; GPU-bound video can skip the
+/// RGB conversion in ffmpeg entirely and travel as NV12 — 62% fewer bytes
+/// through the pipe, staging, and upload at 1440p — converted by the GPU
+/// sampler/shader instead.
+#[derive(Clone)]
+pub enum LiveFrame {
+    Rgba(Arc<Image>),
+    Nv12 { width: u32, height: u32, data: Arc<Vec<u8>>, matrix: YuvMatrix },
+}
+
+impl LiveFrame {
+    pub fn width(&self) -> u32 {
+        match self {
+            LiveFrame::Rgba(img) => img.width,
+            LiveFrame::Nv12 { width, .. } => *width,
+        }
+    }
+    pub fn height(&self) -> u32 {
+        match self {
+            LiveFrame::Rgba(img) => img.height,
+            LiveFrame::Nv12 { height, .. } => *height,
+        }
+    }
+    /// Test/diagnostic pixel access (converts the single pixel for NV12).
+    pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
+        match self {
+            LiveFrame::Rgba(img) => img.pixel(x, y),
+            LiveFrame::Nv12 { data, width, height, matrix } => {
+                let img = nv12_to_rgba(data, *width, *height, *matrix);
+                img.pixel(x, y)
+            }
+        }
+    }
+}
+
+/// Convert a packed NV12 frame (Y plane, then interleaved UV plane at half
+/// resolution) to RGBA. Used by the CPU backend; GPU backends convert in
+/// the sampler/shader instead.
+pub fn nv12_to_rgba(data: &[u8], width: u32, height: u32, matrix: YuvMatrix) -> Image {
+    let (w, h) = (width as usize, height as usize);
+    let mut rgba = vec![0u8; w * h * 4];
+    let (yo, ys, cs) = if matrix.full_range {
+        (0.0f32, 1.0f32, 1.0f32)
+    } else {
+        (16.0 / 255.0, 255.0 / 219.0, 255.0 / 224.0)
+    };
+    let uv_base = w * h;
+    for y in 0..h {
+        for x in 0..w {
+            let yy = (data[y * w + x] as f32 / 255.0 - yo) * ys;
+            let base = uv_base + (y / 2) * w + (x / 2) * 2;
+            let u = (data[base] as f32 / 255.0 - 0.5) * cs;
+            let v = (data[base + 1] as f32 / 255.0 - 0.5) * cs;
+            let (r, g, b) = if matrix.bt709 {
+                (yy + 1.5748 * v, yy - 0.187324 * u - 0.468124 * v, yy + 1.8556 * u)
+            } else {
+                (yy + 1.596 * v, yy - 0.813 * v - 0.392 * u, yy + 2.018 * u)
+            };
+            let i = (y * w + x) * 4;
+            rgba[i] = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba[i + 1] = (g.clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba[i + 2] = (b.clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba[i + 3] = 255;
+        }
+    }
+    Image { width, height, rgba }
+}
+
+/// Map ffprobe colour metadata to conversion parameters. Unspecified
+/// space follows the swscale heuristic (HD → BT.709, SD → BT.601), which
+/// is what our previous ffmpeg-side RGBA conversion effectively used.
+fn yuv_matrix(space: Option<&str>, range: Option<&str>, height: u32) -> YuvMatrix {
+    let bt709 = match space {
+        Some("bt709") => true,
+        Some("bt601") | Some("smpte170m") | Some("bt470bg") | Some("fcc") => false,
+        _ => height >= 720,
+    };
+    YuvMatrix { bt709, full_range: range == Some("pc") }
+}
+
 /// One running animation: a source plus the clock it started on.
 pub struct Animation {
     source: Source,
     start: Instant,
     last_seq: Option<u64>,
+    /// Decoded-ahead video frame held until its schedule slot arrives.
+    pending: Option<(u64, LiveFrame)>,
 }
 
 impl Animation {
@@ -113,11 +203,18 @@ impl Animation {
     /// (single-frame GIF) and the caller should treat it as a still.
     /// `target` caps the decoded frame size at the desktop's pixel size:
     /// a 4K60 clip decodes (and uploads) at display size, not source size.
-    pub fn open(path: &Path, target: Option<(u32, u32)>) -> Result<Option<Animation>, String> {
-        Ok(Source::open(path, target)?.map(|source| Animation {
+    /// `yuv` asks video sources for NV12 frames (GPU backends only; the CPU
+    /// backend converts here instead). GIFs always produce RGBA.
+    pub fn open(
+        path: &Path,
+        target: Option<(u32, u32)>,
+        yuv: bool,
+    ) -> Result<Option<Animation>, String> {
+        Ok(Source::open(path, target, yuv)?.map(|source| Animation {
             source,
             start: Instant::now(),
             last_seq: None,
+            pending: None,
         }))
     }
 
@@ -128,18 +225,33 @@ impl Animation {
     /// rebases to it, so a decoder slower than realtime (4K60 software
     /// h264 manages ~40% here) plays at decode pace with frames dropped
     /// by the capacity-1 channel — never accumulating catch-up debt.
-    pub fn frame_at(&mut self, now: Instant) -> Result<Option<(u64, Arc<Image>)>, String> {
+    pub fn frame_at(&mut self, now: Instant) -> Result<Option<(u64, LiveFrame)>, String> {
         match &mut self.source {
             Source::Video(v) => {
-                let latest = v.try_recv_latest()?;
-                match latest {
-                    Some((seq, image)) if self.last_seq != Some(seq) => {
+                // Schedule gate: the decoder thread runs ahead of realtime
+                // (it has buffers to fill), but presentation stays paced
+                // by the source clock. A frame more than one slot early is
+                // held in `pending`; a late frame rebases the clock so the
+                // daemon never bursts to catch up.
+                if self.pending.is_none() {
+                    self.pending = v.try_recv_latest()?;
+                }
+                let elapsed = now.saturating_duration_since(self.start);
+                let (due_seq, _, _) = v.timing(elapsed);
+                let ready = self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|(seq, _)| *seq <= due_seq + 1);
+                if ready {
+                    let (seq, image) = self.pending.take().expect("checked above");
+                    if seq < due_seq {
                         let dur = v.frame_dur.mul_f64(seq as f64);
                         self.start = now.checked_sub(dur).unwrap_or(self.start);
-                        self.last_seq = Some(seq);
-                        Ok(Some((seq, image)))
                     }
-                    _ => Ok(None),
+                    self.last_seq = Some(seq);
+                    Ok(Some((seq, image)))
+                } else {
+                    Ok(None)
                 }
             }
             Source::Gif(g) => {
@@ -150,7 +262,7 @@ impl Animation {
                 }
                 let image = g.frame_for_seq(seq)?;
                 self.last_seq = Some(seq);
-                Ok(Some((seq, image)))
+                Ok(Some((seq, LiveFrame::Rgba(image))))
             }
         }
     }
@@ -177,11 +289,11 @@ enum Source {
 }
 
 impl Source {
-    fn open(path: &Path, target: Option<(u32, u32)>) -> Result<Option<Source>, String> {
+    fn open(path: &Path, target: Option<(u32, u32)>, yuv: bool) -> Result<Option<Source>, String> {
         if is_gif(path) {
             Ok(GifSource::open(path, target)?.map(Source::Gif))
         } else {
-            Ok(Some(Source::Video(VideoSource::open(path, target)?)))
+            Ok(Some(Source::Video(VideoSource::open(path, target, yuv)?)))
         }
     }
 
@@ -381,7 +493,7 @@ struct VideoSource {
     frame_dur: Duration,
     /// Latest decoded frame from the decoder thread (capacity 1: the
     /// channel itself is the frame-dropper when display is slower).
-    rx: std::sync::mpsc::Receiver<(u64, Arc<Image>)>,
+    rx: std::sync::mpsc::Receiver<(u64, LiveFrame)>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -390,9 +502,14 @@ const FFMPEG_HINT: &str =
     "video wallpapers need ffmpeg/ffprobe in PATH (install the ffmpeg package)";
 
 impl VideoSource {
-    fn open(path: &Path, target: Option<(u32, u32)>) -> Result<VideoSource, String> {
-        let (src_width, src_height, frame_dur) = probe(path)?;
-        let (width, height) = fit_dims(src_width, src_height, target);
+    fn open(path: &Path, target: Option<(u32, u32)>, yuv: bool) -> Result<VideoSource, String> {
+        let (src_width, src_height, frame_dur, matrix) = probe(path)?;
+        let (mut width, mut height) = fit_dims(src_width, src_height, target);
+        if yuv {
+            // NV12 subsamples chroma 2x2: dimensions must be even.
+            width = (width & !1).max(2);
+            height = (height & !1).max(2);
+        }
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_stop = stop.clone();
@@ -406,6 +523,8 @@ impl VideoSource {
                 src_width,
                 src_height,
                 attempts,
+                yuv,
+                matrix,
                 thread_stop,
                 tx,
             )
@@ -430,7 +549,7 @@ impl VideoSource {
     /// The newest frame the decoder thread has produced, if any. Never
     /// blocks: a slow decoder (4K60 software h264 runs at ~40% of realtime
     /// here) degrades to fewer presented frames, not a wedged event loop.
-    fn try_recv_latest(&mut self) -> Result<Option<(u64, Arc<Image>)>, String> {
+    fn try_recv_latest(&mut self) -> Result<Option<(u64, LiveFrame)>, String> {
         let mut latest = None;
         loop {
             match self.rx.try_recv() {
@@ -517,11 +636,17 @@ fn decode_loop(
     src_width: u32,
     src_height: u32,
     attempts: Vec<DecodeAttempt>,
+    yuv: bool,
+    matrix: YuvMatrix,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    tx: std::sync::mpsc::SyncSender<(u64, Arc<Image>)>,
+    tx: std::sync::mpsc::SyncSender<(u64, LiveFrame)>,
 ) {
     use std::sync::atomic::Ordering;
-    let frame_bytes = width as usize * height as usize * 4;
+    let frame_bytes = if yuv {
+        width as usize * height as usize * 3 / 2
+    } else {
+        width as usize * height as usize * 4
+    };
     let mut seq: u64 = 0;
     let mut attempt_idx = 0usize;
     while !stop.load(Ordering::Relaxed) {
@@ -539,9 +664,23 @@ fn decode_loop(
         }
         cmd.args(["-i"]).arg(&path).args(["-map", "0:v:0", "-an"]);
         if (width, height) != (src_width, src_height) {
-            cmd.args(["-vf", &format!("scale={width}:{height}")]);
+            // VAAPI leaves the CPU with download + software scale only:
+            // cap the filter-graph threads at 2 and use bilinear — at
+            // realtime pace that measured ~40% less CPU-seconds than the
+            // auto-threaded bicubic default (wallpaper content tolerates
+            // the slight softness). Software decode keeps both defaults.
+            if matches!(attempt, DecodeAttempt::Vaapi { .. }) {
+                cmd.args([
+                    "-threads",
+                    "2",
+                    "-vf",
+                    &format!("scale={width}:{height}:flags=bilinear"),
+                ]);
+            } else {
+                cmd.args(["-vf", &format!("scale={width}:{height}")]);
+            }
         }
-        cmd.args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"]);
+        cmd.args(["-f", "rawvideo", "-pix_fmt", if yuv { "nv12" } else { "rgba" }, "pipe:1"]);
         let spawned = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -556,11 +695,20 @@ fn decode_loop(
                     Ok(()) => {}
                     Err(_) => break,
                 }
-                let image = Arc::new(Image {
-                    width,
-                    height,
-                    rgba: std::mem::replace(&mut buf, vec![0u8; frame_bytes]),
-                });
+                let image = if yuv {
+                    LiveFrame::Nv12 {
+                        width,
+                        height,
+                        data: Arc::new(std::mem::replace(&mut buf, vec![0u8; frame_bytes])),
+                        matrix,
+                    }
+                } else {
+                    LiveFrame::Rgba(Arc::new(Image {
+                        width,
+                        height,
+                        rgba: std::mem::replace(&mut buf, vec![0u8; frame_bytes]),
+                    }))
+                };
                 let mut pending = (seq, image);
                 let mut sent = false;
                 while !stop.load(Ordering::Relaxed) {
@@ -599,7 +747,7 @@ fn decode_loop(
 }
 
 /// `ffprobe` for (width, height, frame duration) of the first video stream.
-fn probe(path: &Path) -> Result<(u32, u32, Duration), String> {
+fn probe(path: &Path) -> Result<(u32, u32, Duration, YuvMatrix), String> {
     let output = Command::new("ffprobe")
         .args([
             "-v",
@@ -607,7 +755,7 @@ fn probe(path: &Path) -> Result<(u32, u32, Duration), String> {
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=width,height,avg_frame_rate,r_frame_rate,nb_frames",
+            "stream=width,height,avg_frame_rate,r_frame_rate,nb_frames,color_space,color_range",
             "-show_entries",
             "stream_disposition=attached_pic",
             "-of",
@@ -652,7 +800,12 @@ fn probe(path: &Path) -> Result<(u32, u32, Duration), String> {
         == 1;
     let single_frame = stream.get("nb_frames").and_then(|v| v.as_str()) == Some("1");
     let frame_dur = effective_frame_dur(rate, attached_pic || single_frame);
-    Ok((width, height, frame_dur))
+    let matrix = yuv_matrix(
+        stream.get("color_space").and_then(|v| v.as_str()),
+        stream.get("color_range").and_then(|v| v.as_str()),
+        height,
+    );
+    Ok((width, height, frame_dur, matrix))
 }
 
 /// `"30000/1001"` → the frame duration it describes.
@@ -746,7 +899,7 @@ mod tests {
             encoder.encode_frame(solid_frame(8, 8, [255, 0, 0, 255], 100)).unwrap();
             encoder.encode_frame(solid_frame(8, 8, [0, 0, 255, 255], 100)).unwrap();
         }
-        let mut anim = Animation::open(&path, None).unwrap().expect("two-frame gif is animated");
+        let mut anim = Animation::open(&path, None, false).unwrap().expect("two-frame gif is animated");
         let f0 = anim.frame_at(Instant::now()).unwrap().expect("first frame");
         assert_eq!(f0.1.pixel(0, 0), [255, 0, 0, 255]);
         // Same instant again: no new frame.
@@ -777,12 +930,12 @@ mod tests {
             let mut encoder = image::codecs::gif::GifEncoder::new(file);
             encoder.encode_frame(solid_frame(4, 4, [0, 255, 0, 255], 100)).unwrap();
         }
-        assert!(Animation::open(&path, None).unwrap().is_none());
+        assert!(Animation::open(&path, None, false).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Poll `frame_at` until a frame arrives (video decodes on a thread).
-    fn wait_frame(anim: &mut Animation) -> (u64, Arc<Image>) {
+    fn wait_frame(anim: &mut Animation) -> (u64, LiveFrame) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if let Some(f) = anim.frame_at(Instant::now()).expect("frame_at") {
@@ -810,7 +963,7 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "ffmpeg fixture generation failed");
-        let mut anim = Animation::open(&path, None).unwrap().expect("mp4 is animated");
+        let mut anim = Animation::open(&path, None, false).unwrap().expect("mp4 is animated");
         assert_eq!((anim.width(), anim.height()), (16, 16));
         let f0 = wait_frame(&mut anim);
         assert_eq!(f0.0, 0);
@@ -872,7 +1025,7 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "ffmpeg fixture generation failed");
-        let mut anim = Animation::open(&path, None).unwrap().expect("mp4 is animated");
+        let mut anim = Animation::open(&path, None, false).unwrap().expect("mp4 is animated");
         let f0 = wait_frame(&mut anim);
         assert!(f0.1.pixel(32, 32)[0] > 200, "expected red first, got {:?}", f0.1.pixel(32, 32));
         // Consume through the red segment into the blue one (seq >= 15):
@@ -907,7 +1060,7 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "ffmpeg fixture generation failed");
-        let mut anim = Animation::open(&path, None).unwrap().expect("cover mp4 opens");
+        let mut anim = Animation::open(&path, None, false).unwrap().expect("cover mp4 opens");
         let f0 = wait_frame(&mut anim);
         assert!(f0.1.pixel(32, 32)[0] > 200, "expected red cover, got {:?}", f0.1.pixel(32, 32));
         // No second frame boundary for a day: it must never wake the loop.
@@ -922,5 +1075,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    #[test]
+    fn yuv_matrix_mapping() {
+        let m = |cs: Option<&str>, r: Option<&str>, h: u32| yuv_matrix(cs, r, h);
+        assert!(m(Some("bt709"), None, 480).bt709);
+        assert!(!m(Some("bt601"), None, 2160).bt709);
+        assert!(!m(Some("smpte170m"), None, 1080).bt709);
+        // Unspecified falls back to the swscale heuristic by height.
+        assert!(m(None, None, 1080).bt709);
+        assert!(!m(None, None, 480).bt709);
+        assert!(m(Some("unknown"), Some("pc"), 480).full_range);
+        assert!(!m(Some("bt709"), Some("tv"), 1080).full_range);
+        assert!(!m(Some("bt709"), None, 1080).full_range);
+    }
+
+    #[test]
+    fn nv12_conversion_grey_black_white_and_red() {
+        let limited601 = YuvMatrix { bt709: false, full_range: false };
+        let grey = nv12_to_rgba(&[128, 128, 128, 128, 128, 128], 2, 2, limited601);
+        for px in grey.rgba.chunks_exact(4) {
+            for &c in &px[..3] {
+                assert!((122..=138).contains(&c), "grey channel {c}");
+            }
+            assert_eq!(px[3], 255);
+        }
+        let black = nv12_to_rgba(&[16, 16, 16, 16, 128, 128], 2, 2, limited601);
+        assert!(black.rgba[..3].iter().all(|&c| c <= 2), "black: {:?}", &black.rgba[..3]);
+        let white = nv12_to_rgba(&[235, 235, 235, 235, 128, 128], 2, 2, limited601);
+        assert!(white.rgba[..3].iter().all(|&c| c >= 253), "white: {:?}", &white.rgba[..3]);
+        // BT.709 limited pure red (Y=63, U=102, V=240).
+        let red = nv12_to_rgba(
+            &[63, 63, 63, 63, 102, 240],
+            2,
+            2,
+            YuvMatrix { bt709: true, full_range: false },
+        );
+        let px = red.pixel(0, 0);
+        assert!(px[0] > 200 && px[1] < 40 && px[2] < 40, "red decoded as {px:?}");
+    }
 
 }

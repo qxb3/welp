@@ -44,7 +44,7 @@ const FRAMES_IN_FLIGHT: usize = 2;
 
 /// Bytes of the parameter block; must match the layout in
 /// [`transition::SHADER_PREAMBLE_VK`] and [`Push`].
-const PARAM_SIZE: u32 = 88;
+const PARAM_SIZE: u32 = 112;
 
 fn main_cstr() -> &'static CStr {
     c"main"
@@ -63,6 +63,14 @@ struct Texture {
     view: vk::ImageView,
     width: u32,
     height: u32,
+    /// NV12 live frame: `image`/`view` are the luma plane (R8) and `uv`
+    /// the interleaved chroma plane (R8G8 at half resolution); the shader
+    /// converts YUV→RGB itself (external-format YCbCr sampler sampling
+    /// proved unreliable across drivers — red-only output on RADV).
+    yuv: bool,
+    bt709: bool,
+    full: bool,
+    uv: Option<(vk::Image, vk::DeviceMemory, vk::ImageView)>,
 }
 
 struct Frame {
@@ -97,7 +105,7 @@ struct Window {
     cursor: usize,
     /// Texture views currently written into the descriptor set, so the set is only
     /// rewritten when the wallpaper pair actually changes.
-    bound: Option<(vk::ImageView, vk::ImageView)>,
+    bound: Option<(vk::ImageView, vk::ImageView, vk::ImageView, vk::ImageView)>,
     /// Transition name currently compiled, so the per-frame path never rebuilds the
     /// shader source unless the transition changed.
     program: Option<(String, u64)>,
@@ -127,7 +135,7 @@ pub struct VkPainter {
     /// sources use their live sequence (reused in place, see texture.rs).
     textures: HashMap<(PathBuf, u64), Rc<Texture>>,
     /// Current decoded frame per animated path, pushed by the daemon.
-    live: HashMap<PathBuf, (u64, std::sync::Arc<crate::imageutil::Image>)>,
+    live: HashMap<PathBuf, (u64, crate::anim::LiveFrame)>,
     /// Size-changed textures awaiting an idle device before destruction.
     retired: Vec<Rc<Texture>>,
     /// Reused staging buffer for frame uploads, persistently mapped:
@@ -135,6 +143,9 @@ pub struct VkPainter {
     /// host memory per video frame is a measurable stall; the memory is
     /// HOST_COHERENT so no flush is needed between frames.
     staging_cache: Option<(vk::Buffer, vk::DeviceMemory, u64, *mut u8)>,
+    /// Set once an external-YUV upload fails on this driver; NV12 frames
+    /// then take the RGBA conversion path instead.
+    yuv_failed: bool,
     windows: HashMap<usize, Window>,
     info: String,
 }
@@ -157,6 +168,12 @@ struct Push {
     origin: [f32; 2],
     radius: f32,
     plane: f32,
+    from_isyuv: f32,
+    to_isyuv: f32,
+    from_709: f32,
+    to_709: f32,
+    from_full: f32,
+    to_full: f32,
 }
 
 impl VkPainter {
@@ -291,6 +308,16 @@ impl VkPainter {
                 .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(3)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(4)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ];
         let desc_layout = device
             .create_descriptor_set_layout(
@@ -376,6 +403,7 @@ impl VkPainter {
             live: HashMap::new(),
             retired: Vec::new(),
             staging_cache: None,
+            yuv_failed: false,
             windows: HashMap::new(),
             info: format!("Vulkan / {gpu_name}"),
         })

@@ -115,7 +115,10 @@ impl Dispatch<ZwlrLayerSurfaceV1, OutputId> for Daemon {
                 }
                 state.recompute_desktop();
                 state.log(&format!("output {label} configured {}x{} (scale {scale})", size.0, size.1));
-                state.paint_output(pos);
+                // No direct paint here: needs_paint is set above and tick()
+                // paints right after dispatch. Painting from Configure too
+                // double-presented every frame on compositors that send
+                // configure events per commit cycle.
             }
             LayerEvent::Closed => {
                 state.remove_output(data.0);

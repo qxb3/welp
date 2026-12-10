@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use wayland_client::protocol::{
     wl_buffer::WlBuffer,
@@ -17,6 +17,7 @@ use wayland_client::protocol::{
 };
 use wayland_client::{Dispatch, QueueHandle};
 
+use crate::anim::{nv12_to_rgba, LiveFrame};
 use crate::imageutil::{self, Image};
 use crate::transition::{self, Builtin, Order};
 
@@ -32,10 +33,10 @@ const MAX_ORIGINALS: usize = 3;
 pub struct CpuPainter {
     shm: WlShm,
     surfaces: HashMap<usize, CpuSurface>,
-    originals: HashMap<PathBuf, Rc<Image>>,
-    scaled: HashMap<ScaledKey, (Rc<Image>, u64)>,
+    originals: HashMap<PathBuf, Arc<Image>>,
+    scaled: HashMap<ScaledKey, (Arc<Image>, u64)>,
     /// Current decoded frame per animated path, pushed by the daemon.
-    live: HashMap<PathBuf, (u64, std::sync::Arc<Image>)>,
+    live: HashMap<PathBuf, (u64, LiveFrame)>,
     clock: u64,
     threads: usize,
     order: Order,
@@ -247,11 +248,11 @@ impl CpuPainter {
     }
 
     /// Push a decoded animation frame for `path`.
-    pub fn set_live_frame(&mut self, path: &Path, seq: u64, image: std::sync::Arc<Image>) {
-        self.live.insert(path.to_path_buf(), (seq, image));
+    pub fn set_live_frame(&mut self, path: &Path, seq: u64, frame: LiveFrame) {
+        self.live.insert(path.to_path_buf(), (seq, frame));
     }
 
-    fn scaled_for(&mut self, path: &Path, bw: u32, bh: u32) -> Result<Rc<Image>, String> {
+    fn scaled_for(&mut self, path: &Path, bw: u32, bh: u32) -> Result<Arc<Image>, String> {
         let (bw, bh) = (bw.max(1), bh.max(1));
         let (seq, live_img) = match self.live.get(path) {
             Some((seq, img)) => (*seq, Some(img.clone())),
@@ -263,15 +264,23 @@ impl CpuPainter {
             *used = self.clock;
             return Ok(img.clone());
         }
-        let scaled: Rc<Image> = match live_img {
-            // Animated frame at exactly the canvas size: no resize at all,
-            // the blend reads it directly (the per-frame hot path). The
-            // Rc copy here is the frame clone into the scaled cache.
-            Some(img) if img.width == bw && img.height == bh => Rc::new((*img).clone()),
-            Some(img) => Rc::new(imageutil::resize_cover(&img, bw, bh)),
+        let scaled: Arc<Image> = match live_img {
+            // Animated frame at exactly the canvas size: no resize and no
+            // pixel copy — the Arc is shared straight into the cache.
+            // (NV12 frames convert here; GPU backends convert in-shader.)
+            Some(LiveFrame::Rgba(img)) if img.width == bw && img.height == bh => img,
+            Some(LiveFrame::Rgba(img)) => Arc::new(imageutil::resize_cover(&img, bw, bh)),
+            Some(LiveFrame::Nv12 { width, height, data, matrix }) => {
+                let img = nv12_to_rgba(&data, width, height, matrix);
+                if width == bw && height == bh {
+                    Arc::new(img)
+                } else {
+                    Arc::new(imageutil::resize_cover(&img, bw, bh))
+                }
+            }
             None => {
                 let original = self.original_for(path)?;
-                Rc::new(imageutil::resize_cover(&original, bw, bh))
+                Arc::new(imageutil::resize_cover(&original, bw, bh))
             }
         };
         self.scaled.insert(key, (scaled.clone(), self.clock));
@@ -279,23 +288,23 @@ impl CpuPainter {
         Ok(scaled)
     }
 
-    fn original_for(&mut self, path: &Path) -> Result<Rc<Image>, String> {
+    fn original_for(&mut self, path: &Path) -> Result<Arc<Image>, String> {
         if let Some(img) = self.originals.get(path) {
             return Ok(img.clone());
         }
-        let img = Rc::new(imageutil::load(path)?);
+        let img = Arc::new(imageutil::load(path)?);
         self.originals.insert(path.to_path_buf(), img.clone());
         if self.originals.len() > MAX_ORIGINALS {
             let keep: Vec<PathBuf> = self
                 .originals
                 .iter()
-                .filter(|(_, i)| Rc::strong_count(i) > 1)
+                .filter(|(_, i)| Arc::strong_count(i) > 1)
                 .map(|(p, _)| p.clone())
                 .collect();
             let victim = self
                 .originals
                 .iter()
-                .map(|(p, i)| (p.clone(), Rc::strong_count(i), i.width * i.height))
+                .map(|(p, i)| (p.clone(), Arc::strong_count(i), i.width * i.height))
                 .filter(|(p, count, _)| *count == 1 && !keep.contains(p))
                 .min_by_key(|(_, _, px)| *px)
                 .map(|(p, _, _)| p);
@@ -311,7 +320,7 @@ impl CpuPainter {
             let mut victims: Vec<(ScaledKey, u64, u32)> = self
                 .scaled
                 .iter()
-                .filter(|(_, (img, _))| Rc::strong_count(img) == 1)
+                .filter(|(_, (img, _))| Arc::strong_count(img) == 1)
                 .map(|(k, (img, used))| (k.clone(), *used, img.width * img.height))
                 .collect();
             victims.sort_by_key(|(_, used, _)| *used);

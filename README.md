@@ -216,7 +216,9 @@ the frame that is current at that instant, and per-output sets animate only that
   `welp set clip.mp4` fails with that message and the current wallpaper stays up.
 - Per frame, backends re-upload pixels into the *existing* texture (no allocation
   churn) and the daemon wakes only on frame boundaries. Video decodes on a helper
-  thread scaled to your desktop size, so a decoder slower than realtime (4K60
+  thread (VAAPI hardware decode where available, software fallback) scaled to your
+  desktop size and travels as NV12 — 62% fewer bytes than RGBA — with YUV→RGB
+  conversion in the GPU shader/sampler. A decoder slower than realtime (4K60
   software h264 manages ~40% here) drops frames and plays at decode pace instead of
   wedging the daemon. Measured in the headless harness at 720p×2 outputs:
   ~0.1 ms/paint on GL vs ~3.3 ms on CPU — and a still wallpaper still costs zero

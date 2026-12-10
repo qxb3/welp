@@ -2,6 +2,10 @@
 
 use super::*;
 
+use std::sync::Arc;
+
+use crate::anim::{nv12_to_rgba, LiveFrame, YuvMatrix};
+
 impl VkPainter {
     /// Decode and upload an image now, so the first frame does not pay for it.
     pub fn prepare(&mut self, path: &Path) -> Result<(), String> {
@@ -14,9 +18,9 @@ impl VkPainter {
         &mut self,
         path: &Path,
         seq: u64,
-        image: std::sync::Arc<crate::imageutil::Image>,
+        frame: LiveFrame,
     ) {
-        self.live.insert(path.to_path_buf(), (seq, image));
+        self.live.insert(path.to_path_buf(), (seq, frame));
         self.collect_retired();
     }
 
@@ -44,15 +48,23 @@ impl VkPainter {
     }
 
     pub(super) fn texture_for(&mut self, path: &Path) -> Result<Rc<Texture>, String> {
-        let (seq, live_img) = match self.live.get(path) {
-            Some((seq, img)) => (*seq, Some(img.clone())),
+        let (seq, mut live_frame) = match self.live.get(path) {
+            Some((seq, frame)) => (*seq, Some(frame.clone())),
             None => (0, None),
         };
         let key = (path.to_path_buf(), seq);
         if let Some(texture) = self.textures.get(&key) {
             return Ok(texture.clone());
         }
-        if let Some(img) = live_img {
+        // After an external-YUV failure, convert NV12 host-side permanently.
+        if self.yuv_failed {
+            if let Some(LiveFrame::Nv12 { width, height, data, matrix }) = &live_frame {
+                live_frame = Some(LiveFrame::Rgba(Arc::new(nv12_to_rgba(
+                    data, *width, *height, *matrix,
+                ))));
+            }
+        }
+        if let Some(LiveFrame::Rgba(img)) = live_frame.clone() {
             // Reuse the previous frame's image object when the size is
             // unchanged (the common case): re-upload the pixels and keep
             // the same view, so descriptors do not change either.
@@ -63,13 +75,15 @@ impl VkPainter {
                 .cloned();
             if let Some(old_key) = old_key {
                 let old = self.textures[&old_key].clone();
-                if old.width == img.width && old.height == img.height {
+                if !old.yuv && old.width == img.width && old.height == img.height {
                         self.copy_into(
-                            &img,
+                            &img.rgba,
                             old.image,
                             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                             vk::PipelineStageFlags::FRAGMENT_SHADER,
                             vk::AccessFlags::SHADER_READ,
+                            &[Self::rgba_region(img.width, img.height)],
+                            vk::ImageAspectFlags::COLOR,
                         )?;
                         self.textures.remove(&old_key);
                     self.textures.insert(key, old.clone());
@@ -83,6 +97,63 @@ impl VkPainter {
             let texture = Rc::new(self.upload(&img)?);
             self.textures.insert(key, texture.clone());
             return Ok(texture);
+        }
+        if let Some(LiveFrame::Nv12 { width, height, data, matrix }) = live_frame {
+            // External-YUV image sampled through a conversion sampler: the
+            // shader sees plain RGB, no conversion uniforms needed here.
+            let reuse_key = if seq >= 2 {
+                self.textures.keys().find(|(p, s)| p == path && *s == seq - 2).cloned()
+            } else {
+                None
+            };
+            if let Some(old_key) = reuse_key {
+                let old = self.textures[&old_key].clone();
+                if old.yuv && old.width == width && old.height == height {
+                    let y_len = width as usize * height as usize;
+                    let (y_plane, uv_plane) = data.split_at(y_len);
+                    let uv_image = old.uv.expect("yuv textures carry a uv plane").0;
+                    self.copy_into(
+                        y_plane,
+                        old.image,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::AccessFlags::SHADER_READ,
+                        &[Self::rgba_region(width, height)],
+                        vk::ImageAspectFlags::COLOR,
+                    )?;
+                    self.copy_into(
+                        uv_plane,
+                        uv_image,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::AccessFlags::SHADER_READ,
+                        &[Self::rgba_region(width / 2, height / 2)],
+                        vk::ImageAspectFlags::COLOR,
+                    )?;
+                    self.textures.remove(&old_key);
+                    self.textures.insert(key, old.clone());
+                    return Ok(old);
+                }
+                self.textures.remove(&old_key);
+                self.retired.push(old);
+            }
+            match self.upload_yuv(&data, width, height, matrix) {
+                Ok(tex) => {
+                    let tex = Rc::new(tex);
+                    self.textures.insert(key, tex.clone());
+                    return Ok(tex);
+                }
+                Err(e) => {
+                    self.yuv_failed = true;
+                    eprintln!(
+                        "welp: Vulkan YUV textures unavailable ({e}); converting NV12 on the CPU instead"
+                    );
+                    let img = Arc::new(nv12_to_rgba(&data, width, height, matrix));
+                    let tex = Rc::new(self.upload(&img)?);
+                    self.textures.insert(key, tex.clone());
+                    return Ok(tex);
+                }
+            }
         }
         let image = imageutil::load(path)?;
         let texture = Rc::new(self.upload(&image)?);
@@ -129,11 +200,13 @@ impl VkPainter {
                 .bind_image_memory(vk_image, memory, 0)
                 .map_err(|e| format!("vkBindImageMemory: {e}"))?;
         self.copy_into(
-            image,
+            &image.rgba,
             vk_image,
             vk::ImageLayout::UNDEFINED,
             vk::PipelineStageFlags::TOP_OF_PIPE,
             vk::AccessFlags::empty(),
+            &[Self::rgba_region(w, h)],
+            vk::ImageAspectFlags::COLOR,
         )?;
             let view = self
                 .device
@@ -147,23 +220,25 @@ impl VkPainter {
                 )
                 .map_err(|e| format!("vkCreateImageView: {e}"))?;
 
-            Ok(Texture { image: vk_image, memory, view, width: w, height: h })
+            Ok(Texture { image: vk_image, memory, view, width: w, height: h, yuv: false, bt709: false, full: false, uv: None })
         }
     }
 
     /// Upload `image` pixels into an existing Vulkan image: staging buffer,
     /// one-shot copy, layout barriers both ways. For a fresh image the old
     /// layout is UNDEFINED; for a reused frame texture it is SHADER_READ_ONLY.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn copy_into(
         &mut self,
-        image: &imageutil::Image,
+        bytes: &[u8],
         vk_image: vk::Image,
         old_layout: vk::ImageLayout,
         src_stage: vk::PipelineStageFlags,
         src_access: vk::AccessFlags,
+        regions: &[vk::BufferImageCopy],
+        aspect: vk::ImageAspectFlags,
     ) -> Result<(), String> {
-        let (w, h) = (image.width, image.height);
-        let size = w as vk::DeviceSize * h as vk::DeviceSize * 4;
+        let size = bytes.len() as vk::DeviceSize;
         // SAFETY: module contract (see mod.rs) — every object touched
         // is owned by this painter and the device outlives it.
         unsafe {
@@ -201,7 +276,11 @@ impl VkPainter {
             }
             .0;
             let ptr = self.staging_cache.map(|(_, _, _, p)| p).expect("just set");
-            std::ptr::copy_nonoverlapping(image.rgba.as_ptr(), ptr, size as usize);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, size as usize);
+            let range = vk::ImageSubresourceRange::default()
+                .aspect_mask(aspect)
+                .level_count(1)
+                .layer_count(1);
             let cmd = self.one_shot_begin()?;
             self.device.cmd_pipeline_barrier(
                 cmd,
@@ -216,7 +295,7 @@ impl VkPainter {
                     .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .image(vk_image)
-                    .subresource_range(color_range())
+                    .subresource_range(range)
                     .src_access_mask(src_access)
                     .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)],
             );
@@ -225,13 +304,7 @@ impl VkPainter {
                 staging,
                 vk_image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &[vk::BufferImageCopy::default()
-                    .image_subresource(
-                        vk::ImageSubresourceLayers::default()
-                            .aspect_mask(vk::ImageAspectFlags::COLOR)
-                            .layer_count(1),
-                    )
-                    .image_extent(vk::Extent3D { width: w, height: h, depth: 1 })],
+                regions,
             );
             self.device.cmd_pipeline_barrier(
                 cmd,
@@ -246,7 +319,7 @@ impl VkPainter {
                     .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .image(vk_image)
-                    .subresource_range(color_range())
+                    .subresource_range(range)
                     .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                     .dst_access_mask(vk::AccessFlags::SHADER_READ)],
             );
@@ -256,10 +329,146 @@ impl VkPainter {
         }
     }
 
+    fn rgba_region(w: u32, h: u32) -> vk::BufferImageCopy {
+        vk::BufferImageCopy::default()
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .layer_count(1),
+            )
+            .image_extent(vk::Extent3D { width: w, height: h, depth: 1 })
+    }
+
+
+    /// Create a two-plane external-YUV image for one NV12 frame, with a
+    /// YCbCr-conversion sampler so the existing shader samples RGB.
+    fn plane_image(
+        &self,
+        format: vk::Format,
+        w: u32,
+        h: u32,
+    ) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), String> {
+        // SAFETY: module contract (see mod.rs).
+        unsafe {
+            let image = self
+                .device
+                .create_image(
+                    &vk::ImageCreateInfo::default()
+                        .image_type(vk::ImageType::TYPE_2D)
+                        .format(format)
+                        .extent(vk::Extent3D { width: w, height: h, depth: 1 })
+                        .mip_levels(1)
+                        .array_layers(1)
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .tiling(vk::ImageTiling::OPTIMAL)
+                        .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
+                        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                        .initial_layout(vk::ImageLayout::UNDEFINED),
+                    None,
+                )
+                .map_err(|e| format!("vkCreateImage: {e}"))?;
+            let req = self.device.get_image_memory_requirements(image);
+            let memory = match self.device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(
+                        self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                            .ok_or_else(|| "no device-local memory for a texture".to_string())?,
+                    ),
+                None,
+            ) {
+                Ok(m) => m,
+                Err(e) => {
+                    self.device.destroy_image(image, None);
+                    return Err(format!("vkAllocateMemory: {e}"));
+                }
+            };
+            if let Err(e) = self.device.bind_image_memory(image, memory, 0) {
+                self.device.destroy_image(image, None);
+                self.device.free_memory(memory, None);
+                return Err(format!("vkBindImageMemory: {e}"));
+            }
+            let view = self
+                .device
+                .create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(image)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(format)
+                        .subresource_range(color_range()),
+                    None,
+                )
+                .map_err(|e| format!("vkCreateImageView: {e}"))?;
+            Ok((image, memory, view))
+        }
+    }
+
+    /// Two-plane NV12 texture: R8 luma + R8G8 chroma at half resolution.
+    /// The shader converts YUV→RGB (same approach as GL); external-format
+    /// YCbCr sampler sampling proved unreliable (luma-only output on RADV).
+    pub(super) fn upload_yuv(
+        &mut self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        matrix: YuvMatrix,
+    ) -> Result<Texture, String> {
+        let y_len = width as usize * height as usize;
+        let (y_plane, uv_plane) = data.split_at(y_len);
+        let (y_image, y_memory, y_view) =
+            self.plane_image(vk::Format::R8_UNORM, width, height)?;
+        let uv = match self.plane_image(vk::Format::R8G8_UNORM, width / 2, height / 2) {
+            Ok(uv) => uv,
+            Err(e) => {
+                // SAFETY: module contract.
+                unsafe {
+                    self.device.destroy_image_view(y_view, None);
+                    self.device.destroy_image(y_image, None);
+                    self.device.free_memory(y_memory, None);
+                }
+                return Err(e);
+            }
+        };
+        self.copy_into(
+            y_plane,
+            y_image,
+            vk::ImageLayout::UNDEFINED,
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::AccessFlags::empty(),
+            &[Self::rgba_region(width, height)],
+            vk::ImageAspectFlags::COLOR,
+        )?;
+        self.copy_into(
+            uv_plane,
+            uv.0,
+            vk::ImageLayout::UNDEFINED,
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::AccessFlags::empty(),
+            &[Self::rgba_region(width / 2, height / 2)],
+            vk::ImageAspectFlags::COLOR,
+        )?;
+        Ok(Texture {
+            image: y_image,
+            memory: y_memory,
+            view: y_view,
+            width,
+            height,
+            yuv: true,
+            bt709: matrix.bt709,
+            full: matrix.full_range,
+            uv: Some(uv),
+        })
+    }
+
     pub(super) fn destroy_texture(&self, texture: Texture) {
         // SAFETY: module contract (see mod.rs) — every object touched
         // is owned by this painter and the device outlives it.
         unsafe {
+            if let Some((uv_image, uv_memory, uv_view)) = texture.uv {
+                self.device.destroy_image_view(uv_view, None);
+                self.device.destroy_image(uv_image, None);
+                self.device.free_memory(uv_memory, None);
+            }
             self.device.destroy_image_view(texture.view, None);
             self.device.destroy_image(texture.image, None);
             self.device.free_memory(texture.memory, None);

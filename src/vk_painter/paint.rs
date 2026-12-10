@@ -62,6 +62,12 @@ impl VkPainter {
                 origin: [scene.origin_px.0, scene.origin_px.1],
                 radius,
                 plane: scene.plane.as_f32(),
+                from_isyuv: if from.yuv { 1.0 } else { 0.0 },
+                to_isyuv: if to.yuv { 1.0 } else { 0.0 },
+                from_709: if from.bt709 { 1.0 } else { 0.0 },
+                to_709: if to.bt709 { 1.0 } else { 0.0 },
+                from_full: if from.full { 1.0 } else { 0.0 },
+                to_full: if to.full { 1.0 } else { 0.0 },
             };
 
             let pipeline = self.pipeline_for(win, scene.transition)?;
@@ -97,16 +103,22 @@ impl VkPainter {
             );
 
             // Descriptors only change when a different pair of wallpapers is set.
-            let wanted = (from.view, to.view);
+            // Bindings 3/4 carry the chroma planes for NV12 sources (unused
+            // otherwise; bound to the luma view to keep the set valid).
+            let from_uv_view = from.uv.map(|(_, _, v)| v).unwrap_or(from.view);
+            let to_uv_view = to.uv.map(|(_, _, v)| v).unwrap_or(to.view);
+            let wanted = (from.view, to.view, from_uv_view, to_uv_view);
             if win.bound != Some(wanted) {
-                let from_info = [vk::DescriptorImageInfo::default()
-                    .image_view(from.view)
-                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                    .sampler(self.sampler)];
-                let to_info = [vk::DescriptorImageInfo::default()
-                    .image_view(to.view)
-                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                    .sampler(self.sampler)];
+                let mk_info = |view| {
+                    [vk::DescriptorImageInfo::default()
+                        .image_view(view)
+                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                        .sampler(self.sampler)]
+                };
+                let from_info = mk_info(from.view);
+                let to_info = mk_info(to.view);
+                let from_uv_info = mk_info(from_uv_view);
+                let to_uv_info = mk_info(to_uv_view);
                 let writes = [
                     vk::WriteDescriptorSet::default()
                         .dst_set(win.desc)
@@ -118,6 +130,16 @@ impl VkPainter {
                         .dst_binding(1)
                         .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                         .image_info(&to_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(win.desc)
+                        .dst_binding(3)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&from_uv_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(win.desc)
+                        .dst_binding(4)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&to_uv_info),
                 ];
                 self.device.update_descriptor_sets(&writes, &[]);
                 win.bound = Some(wanted);

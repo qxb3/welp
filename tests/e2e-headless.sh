@@ -78,6 +78,15 @@ ffmpeg -y -v error \
   -f lavfi -i "color=c=blue:s=320x180:d=0.7:r=10,format=rgb8" \
   -f lavfi -i "color=c=lime:s=320x180:d=0.7:r=10,format=rgb8" \
   -filter_complex "[0][1]concat=n=2:v=1:a=0,format=rgb8" "$WORK/anim.gif"
+# Asymmetric GIF: frame 0 (held 3s) is top-red / bottom-blue, frame 1 the
+# inverse. Catches vertical-flip regressions in live-frame upload that
+# solid-colour fixtures cannot see (the GL flip moved into the shader).
+ffmpeg -y -v error \
+  -f lavfi -i "color=c=red:s=640x180:d=3:r=10,format=rgb8" \
+  -f lavfi -i "color=c=blue:s=640x180:d=3:r=10,format=rgb8" \
+  -f lavfi -i "color=c=blue:s=640x180:d=3:r=10,format=rgb8" \
+  -f lavfi -i "color=c=red:s=640x180:d=3:r=10,format=rgb8" \
+  -filter_complex "[0:v][1:v]vstack=inputs=2[a];[2:v][3:v]vstack=inputs=2[b];[a][b]concat=n=2:v=1:a=0,format=rgb8" "$WORK/asym.gif"
 # MP4: blue 0.6s + lime 0.6s (1.2s loop), x264 with mpeg4 fallback.
 ffmpeg -y -v error \
   -f lavfi -i "color=c=blue:s=320x180:d=0.6:r=10" \
@@ -126,6 +135,14 @@ best = min(cands, key=lambda k: sum((a-c)**2 for a,c in zip((r,g,b), cands[k])))
 d = sum((a-c)**2 for a,c in zip((r,g,b), cands[best]))
 print(best if d < 120*120 else 'other')
 " "$1"
+}
+close_to() { # close_to "r,g,b" "r,g,b" → exit 0 if within 28 LSB euclidean/channel
+  python3 -c "
+import sys
+a = tuple(map(int, sys.argv[1].split(',')))
+b = tuple(map(int, sys.argv[2].split(',')))
+sys.exit(0 if sum((x-y)**2 for x, y in zip(a, b)) <= 3 * 28 * 28 else 1)
+" "$1" "$2"
 }
 sample_colours() { # sample_colours <n> <interval_s> [x] [y] → unique classified colours, space-separated
   local n="$1" iv="$2" x="${3:-640}" y="${4:-360}" f
@@ -236,6 +253,37 @@ if start_daemon gl "$WORK/gl-frames.log"; then
     echo "$cols" | grep -qw blue && echo "$cols" | grep -qw lime \
       && ok "gl gif animates (blue+lime seen)" || bad "gl gif colours seen: $cols"
     note "gl gif paint_us median: $(paint_us_median "$WORK/gl-frames.log") µs"
+    # Live-frame orientation: asym.gif frame 0 is top-red/bottom-blue for 3s.
+    # With a 1ms transition we land on it immediately; a flip bug swaps the
+    # halves and fails this deterministically (solid fixtures cannot).
+    "$WELP_BIN" set "$WORK/asym.gif" --transition fade --duration 1 >/dev/null
+    sleep 0.6
+    grim "$WORK/asym.png" >/dev/null 2>&1
+    top="$(classify "$(centre "$WORK/asym.png" 640 180)")"
+    bot="$(classify "$(centre "$WORK/asym.png" 640 540)")"
+    if [ "$top" = "red" ] && [ "$bot" = "blue" ]; then
+      ok "gl live frames are not vertically flipped (top=$top bottom=$bot)"
+    else
+      bad "gl live frame orientation wrong (top=$top bottom=$bot, want red/blue)"
+    fi
+    # NV12 transport accuracy on GL: pure blue/lime segments must land
+    # within 28 LSB of the primaries (catches matrix/range mistakes that
+    # the loose classify() above cannot).
+    "$WELP_BIN" set "$WORK/anim.mp4" --transition fade --duration 1 >/dev/null
+    sleep 0.4
+    saw_blue=0; saw_lime=0
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      grim "$WORK/nv12.png" >/dev/null 2>&1
+      rgb="$(centre "$WORK/nv12.png")"
+      close_to "$rgb" "0,0,255" && saw_blue=1
+      close_to "$rgb" "0,255,0" && saw_lime=1
+      sleep 0.3
+    done
+    if [ "$saw_blue" = 1 ] && [ "$saw_lime" = 1 ]; then
+      ok "gl mp4 NV12 colours accurate (blue+lime within 28 LSB)"
+    else
+      bad "gl mp4 NV12 colours off (blue=$saw_blue lime=$saw_lime)"
+    fi
   else
     skip "gl backend unavailable in this host's headless EGL ($(status | cut -d' ' -f1))"
   fi
@@ -257,6 +305,21 @@ if start_daemon vulkan "$WORK/vk-frames.log"; then
     echo "$cols" | grep -qw blue && echo "$cols" | grep -qw lime \
       && ok "vulkan gif animates (blue+lime seen)" || bad "vulkan gif colours seen: $cols"
     note "vk gif paint_us median: $(paint_us_median "$WORK/vk-frames.log") µs"
+    "$WELP_BIN" set "$WORK/anim.mp4" --transition fade --duration 1 >/dev/null
+    sleep 0.4
+    saw_blue=0; saw_lime=0
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      grim "$WORK/nv12vk.png" >/dev/null 2>&1
+      rgb="$(centre "$WORK/nv12vk.png")"
+      close_to "$rgb" "0,0,255" && saw_blue=1
+      close_to "$rgb" "0,255,0" && saw_lime=1
+      sleep 0.3
+    done
+    if [ "$saw_blue" = 1 ] && [ "$saw_lime" = 1 ]; then
+      ok "vk mp4 NV12 colours accurate (blue+lime within 28 LSB)"
+    else
+      bad "vk mp4 NV12 colours off (blue=$saw_blue lime=$saw_lime)"
+    fi
   else
     skip "vulkan backend unavailable here ($(status | cut -d' ' -f1))"
   fi

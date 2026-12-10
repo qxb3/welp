@@ -41,6 +41,16 @@ uniform vec2 u_desktop_size;
 uniform vec2 u_origin;
 uniform float u_radius;
 uniform float u_plane;
+uniform float u_from_flip;
+uniform float u_to_flip;
+uniform sampler2D u_from_yuvtex;
+uniform sampler2D u_to_yuvtex;
+uniform float u_from_isyuv;
+uniform float u_to_isyuv;
+uniform float u_from_709;
+uniform float u_to_709;
+uniform float u_from_full;
+uniform float u_to_full;
 
 vec2 ww_px(vec2 duv) {
     return duv * u_desktop_size;
@@ -67,19 +77,39 @@ float ww_sweep(float p) {
     return clamp((p - (1.0 - left - wide)) / max(wide, 1e-4), 0.0, 1.0);
 }
 
-vec4 ww_pick(sampler2D tex, vec2 rect_uv, vec2 rect_size, vec2 duv) {
+vec3 ww_yuv2rgb(float y, vec2 uv, float m709, float full) {
+    float yo = mix(16.0 / 255.0, 0.0, full);
+    float ys = mix(255.0 / 219.0, 1.0, full);
+    float cs = mix(255.0 / 224.0, 1.0, full);
+    float yy = (y - yo) * ys;
+    float u = uv.x * cs;
+    float v = uv.y * cs;
+    vec3 c601 = vec3(yy + 1.596 * v, yy - 0.813 * v - 0.392 * u, yy + 2.018 * u);
+    vec3 c709 = vec3(yy + 1.5748 * v, yy - 0.187324 * u - 0.468124 * v, yy + 1.8556 * u);
+    return clamp(mix(c601, c709, m709), 0.0, 1.0);
+}
+
+vec4 ww_pick(sampler2D tex, sampler2D uvtex, vec2 rect_uv, vec2 rect_size, vec2 duv, float flip, float isyuv, float m709, float full) {
     vec2 uv = mix(ww_local(duv), duv, u_plane);
     vec2 c = clamp(uv, 0.0, 1.0);
-    // Textures are uploaded bottom-up, so mirror v inside the crop rect.
-    return texture2D(tex, rect_uv + vec2(c.x, 1.0 - c.y) * rect_size);
+    // flip=1: texture stored bottom-up (stills). flip=0: stored top-down
+    // (live animation frames, uploaded without a flip copy).
+    float vy = mix(c.y, 1.0 - c.y, flip);
+    vec2 tuv = rect_uv + vec2(c.x, vy) * rect_size;
+    if (isyuv < 0.5) {
+        return texture2D(tex, tuv);
+    }
+    float yy = texture2D(tex, tuv).r;
+    vec2 cc = texture2D(uvtex, tuv).ra - 0.5;
+    return vec4(ww_yuv2rgb(yy, cc, m709, full), 1.0);
 }
 
 vec4 ww_from(vec2 duv) {
-    return ww_pick(u_from, u_from_uv, u_from_size, duv);
+    return ww_pick(u_from, u_from_yuvtex, u_from_uv, u_from_size, duv, u_from_flip, u_from_isyuv, u_from_709, u_from_full);
 }
 
 vec4 ww_to(vec2 duv) {
-    return ww_pick(u_to, u_to_uv, u_to_size, duv);
+    return ww_pick(u_to, u_to_yuvtex, u_to_uv, u_to_size, duv, u_to_flip, u_to_isyuv, u_to_709, u_to_full);
 }
 
 // Picture-space uv -> the desktop uv ww_from/ww_to expect.
@@ -135,6 +165,12 @@ layout(set = 0, binding = 2) uniform Params {
     vec2 u_origin;
     float u_radius;
     float u_plane;
+    float u_from_isyuv;
+    float u_to_isyuv;
+    float u_from_709;
+    float u_to_709;
+    float u_from_full;
+    float u_to_full;
 };
 
 layout(location = 0) out vec2 v_uv;
@@ -162,6 +198,8 @@ layout(location = 0) out vec4 ww_out;
 
 layout(set = 0, binding = 0) uniform sampler2D u_from;
 layout(set = 0, binding = 1) uniform sampler2D u_to;
+layout(set = 0, binding = 3) uniform sampler2D u_from_yuvtex;
+layout(set = 0, binding = 4) uniform sampler2D u_to_yuvtex;
 
 layout(set = 0, binding = 2) uniform Params {
     float u_progress;
@@ -177,6 +215,12 @@ layout(set = 0, binding = 2) uniform Params {
     vec2 u_origin;
     float u_radius;
     float u_plane;
+    float u_from_isyuv;
+    float u_to_isyuv;
+    float u_from_709;
+    float u_to_709;
+    float u_from_full;
+    float u_to_full;
 };
 
 vec2 ww_px(vec2 duv) {
@@ -197,19 +241,37 @@ float ww_sweep(float p) {
     return clamp((p - (1.0 - left - wide)) / max(wide, 1e-4), 0.0, 1.0);
 }
 
-vec4 ww_pick(sampler2D tex, vec2 rect_uv, vec2 rect_size, vec2 duv) {
+vec3 ww_yuv2rgb(float y, vec2 uv, float m709, float full) {
+    float yo = mix(16.0 / 255.0, 0.0, full);
+    float ys = mix(255.0 / 219.0, 1.0, full);
+    float cs = mix(255.0 / 224.0, 1.0, full);
+    float yy = (y - yo) * ys;
+    float u = uv.x * cs;
+    float v = uv.y * cs;
+    vec3 c601 = vec3(yy + 1.596 * v, yy - 0.813 * v - 0.392 * u, yy + 2.018 * u);
+    vec3 c709 = vec3(yy + 1.5748 * v, yy - 0.187324 * u - 0.468124 * v, yy + 1.8556 * u);
+    return clamp(mix(c601, c709, m709), 0.0, 1.0);
+}
+
+vec4 ww_pick(sampler2D tex, sampler2D uvtex, vec2 rect_uv, vec2 rect_size, vec2 duv, float isyuv, float m709, float full) {
     vec2 uv = mix(ww_local(duv), duv, u_plane);
     vec2 c = clamp(uv, 0.0, 1.0);
     // Unlike GL, textures are uploaded top-down here, so v is not mirrored.
-    return texture(tex, rect_uv + c * rect_size);
+    vec2 tuv = rect_uv + c * rect_size;
+    if (isyuv < 0.5) {
+        return texture(tex, tuv);
+    }
+    float yy = texture(tex, tuv).r;
+    vec2 cc = texture(uvtex, tuv).rg - 0.5;
+    return vec4(ww_yuv2rgb(yy, cc, m709, full), 1.0);
 }
 
 vec4 ww_from(vec2 duv) {
-    return ww_pick(u_from, u_from_uv, u_from_size, duv);
+    return ww_pick(u_from, u_from_yuvtex, u_from_uv, u_from_size, duv, u_from_isyuv, u_from_709, u_from_full);
 }
 
 vec4 ww_to(vec2 duv) {
-    return ww_pick(u_to, u_to_uv, u_to_size, duv);
+    return ww_pick(u_to, u_to_yuvtex, u_to_uv, u_to_size, duv, u_to_isyuv, u_to_709, u_to_full);
 }
 
 vec2 ww_desktop_of(vec2 puv) {

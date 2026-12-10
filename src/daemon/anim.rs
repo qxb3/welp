@@ -45,7 +45,10 @@ impl Daemon {
             (self.desktop.0 * max_scale).round().max(1.0) as u32,
             (self.desktop.1 * max_scale).round().max(1.0) as u32,
         );
-        let Some(mut anim) = crate::anim::Animation::open(path, Some(target))? else {
+        // GPU backends take NV12 straight from ffmpeg (conversion in the
+        // sampler/shader); the CPU backend converts itself.
+        let yuv = self.painter.backend_name() != "cpu";
+        let Some(mut anim) = crate::anim::Animation::open(path, Some(target), yuv)? else {
             return Ok(false);
         };
         // Video decodes on a thread: wait (bounded) for its first frame so

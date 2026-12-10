@@ -16,6 +16,7 @@ use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::Proxy;
 use wayland_egl::WlEglSurface;
 
+use crate::anim::{LiveFrame, YuvMatrix};
 use crate::imageutil;
 use crate::transition::{self, ShaderLibrary};
 
@@ -66,12 +67,30 @@ struct DrawParams {
     radius: f32,
     from_rect: imageutil::UvRect,
     to_rect: imageutil::UvRect,
+    /// 1.0 when the texture is stored bottom-up (stills), 0.0 top-down (live).
+    from_flip: f32,
+    to_flip: f32,
+    from_isyuv: f32,
+    to_isyuv: f32,
+    from_709: f32,
+    to_709: f32,
+    from_full: f32,
+    to_full: f32,
 }
 
 struct GpuTexture {
     id: glow::Texture,
     width: u32,
     height: u32,
+    /// True when rows are stored top-down (live animation frames, uploaded
+    /// without the flip copy stills get via load_bottom_up).
+    top_down: bool,
+    /// NV12 live frame: `id` is the luma (GL_LUMINANCE) texture and
+    /// `chroma` the interleaved UV plane (GL_LUMINANCE_ALPHA, half size).
+    chroma: Option<glow::Texture>,
+    yuv: bool,
+    bt709: bool,
+    full: bool,
 }
 
 struct Program {
@@ -98,6 +117,16 @@ struct Locs {
     plane: Option<glow::UniformLocation>,
     origin: Option<glow::UniformLocation>,
     radius: Option<glow::UniformLocation>,
+    from_flip: Option<glow::UniformLocation>,
+    to_flip: Option<glow::UniformLocation>,
+    from_yuvtex: Option<glow::UniformLocation>,
+    to_yuvtex: Option<glow::UniformLocation>,
+    from_isyuv: Option<glow::UniformLocation>,
+    to_isyuv: Option<glow::UniformLocation>,
+    from_709: Option<glow::UniformLocation>,
+    to_709: Option<glow::UniformLocation>,
+    from_full: Option<glow::UniformLocation>,
+    to_full: Option<glow::UniformLocation>,
 }
 
 struct Window {
@@ -122,10 +151,7 @@ pub struct GlPainter {
     /// as a new entry (reusing the previous entry's GL name, see texture_for).
     textures: HashMap<(PathBuf, u64), Rc<GpuTexture>>,
     /// Current decoded frame per animated path, pushed by the daemon.
-    live: HashMap<PathBuf, (u64, std::sync::Arc<crate::imageutil::Image>)>,
-    /// Reusable row-flip buffer for live frames (avoids a full-frame
-    /// allocation + copy per animation frame).
-    flip_scratch: Vec<u8>,
+    live: HashMap<PathBuf, (u64, LiveFrame)>,
     shaders: ShaderLibrary,
     current: Option<usize>,
     vertex_shader: glow::Shader,
@@ -250,7 +276,6 @@ impl GlPainter {
             programs: HashMap::new(),
             textures: HashMap::new(),
             live: HashMap::new(),
-            flip_scratch: Vec::new(),
             shaders,
             current: None,
             vertex_shader,
@@ -371,6 +396,9 @@ impl GlPainter {
             for (_, tex) in self.textures.drain() {
                 if let Ok(t) = Rc::try_unwrap(tex) {
                     self.gl.delete_texture(t.id);
+                    if let Some(uv) = t.chroma {
+                        self.gl.delete_texture(uv);
+                    }
                 }
             }
             for (_, prog) in self.programs.drain() {
@@ -437,31 +465,24 @@ impl GlPainter {
         &mut self,
         path: &Path,
         seq: u64,
-        image: std::sync::Arc<crate::imageutil::Image>,
+        frame: LiveFrame,
     ) {
-        self.live.insert(path.to_path_buf(), (seq, image));
+        self.live.insert(path.to_path_buf(), (seq, frame));
     }
 
     fn texture_for(&mut self, path: &Path) -> Result<Rc<GpuTexture>, String> {
-        let (seq, live_img) = match self.live.get(path) {
-            Some((seq, img)) => (*seq, Some(img.clone())),
+        let (seq, live_frame) = match self.live.get(path) {
+            Some((seq, frame)) => (*seq, Some(frame.clone())),
             None => (0, None),
         };
         let key = (path.to_path_buf(), seq);
         if let Some(tex) = self.textures.get(&key) {
             return Ok(tex.clone());
         }
-        if let Some(img) = live_img {
-            // Flip rows into GL order in a reusable scratch buffer (no
-            // full-frame allocation per animation frame).
-            let stride = img.width as usize * 4;
-            self.flip_scratch.clear();
-            self.flip_scratch.resize(img.rgba.len(), 0);
-            for y in 0..img.height as usize {
-                let src = (img.height as usize - 1 - y) * stride;
-                self.flip_scratch[y * stride..(y + 1) * stride]
-                    .copy_from_slice(&img.rgba[src..src + stride]);
-            }
+        if let Some(LiveFrame::Rgba(img)) = live_frame.clone() {
+            // Live frames upload top-down as decoded; the shader flips via
+            // u_from_flip/u_to_flip (see ww_pick), so there is no per-frame
+            // flip copy of the whole picture.
             // Ping-pong reuse: re-upload into the texture from two frames
             // ago, not last frame's. Writing into a texture the previous
             // draw is still sampling stalls on implicit sync (measured
@@ -489,7 +510,7 @@ impl GlPainter {
                             img.height as i32,
                             glow::RGBA,
                             glow::UNSIGNED_BYTE,
-                            glow::PixelUnpackData::Slice(Some(&self.flip_scratch)),
+                            glow::PixelUnpackData::Slice(Some(&img.rgba)),
                         );
                     }
                     self.textures.remove(&old_key);
@@ -500,7 +521,48 @@ impl GlPainter {
                 // deleted by trim_textures/destroy; rare path).
                 self.textures.remove(&old_key);
             }
-            let tex = Rc::new(self.upload_texture(img.width, img.height, &self.flip_scratch)?);
+            let tex = Rc::new(self.upload_texture(img.width, img.height, &img.rgba, true)?);
+            self.textures.insert(key, tex.clone());
+            return Ok(tex);
+        }
+        if let Some(LiveFrame::Nv12 { width, height, data, matrix }) = live_frame {
+            // NV12: luma plane then interleaved chroma at half resolution.
+            // Same ping-pong discipline as RGBA live frames.
+            let y_len = width as usize * height as usize;
+            let (y_plane, uv_plane) = data.split_at(y_len);
+            let reuse_key = if seq >= 2 {
+                self.textures.keys().find(|(p, s)| p == path && *s == seq - 2).cloned()
+            } else {
+                None
+            };
+            if let Some(old_key) = reuse_key {
+                let old = self.textures[&old_key].clone();
+                if old.yuv && old.width == width && old.height == height {
+                    let chroma = old.chroma.expect("yuv textures carry chroma");
+                    // SAFETY: own context; plane sizes match the textures.
+                    unsafe {
+                        self.gl.bind_texture(glow::TEXTURE_2D, Some(old.id));
+                        self.gl.tex_sub_image_2d(
+                            glow::TEXTURE_2D, 0, 0, 0,
+                            width as i32, height as i32,
+                            glow::LUMINANCE, glow::UNSIGNED_BYTE,
+                            glow::PixelUnpackData::Slice(Some(y_plane)),
+                        );
+                        self.gl.bind_texture(glow::TEXTURE_2D, Some(chroma));
+                        self.gl.tex_sub_image_2d(
+                            glow::TEXTURE_2D, 0, 0, 0,
+                            (width / 2) as i32, (height / 2) as i32,
+                            glow::LUMINANCE_ALPHA, glow::UNSIGNED_BYTE,
+                            glow::PixelUnpackData::Slice(Some(uv_plane)),
+                        );
+                    }
+                    self.textures.remove(&old_key);
+                    self.textures.insert(key, old.clone());
+                    return Ok(old);
+                }
+                self.textures.remove(&old_key);
+            }
+            let tex = Rc::new(self.upload_yuv_texture(width, height, y_plane, uv_plane, matrix)?);
             self.textures.insert(key, tex.clone());
             return Ok(tex);
         }
@@ -511,12 +573,12 @@ impl GlPainter {
         // rows are converted straight into that order: v=0 is the bottom of the picture
         // and the result is upright.
         let img = imageutil::load_bottom_up(path)?;
-        let tex = Rc::new(self.upload_texture(img.width, img.height, &img.rgba)?);
+        let tex = Rc::new(self.upload_texture(img.width, img.height, &img.rgba, false)?);
         self.textures.insert(key, tex.clone());
         Ok(tex)
     }
 
-    fn upload_texture(&self, width: u32, height: u32, rgba: &[u8]) -> Result<GpuTexture, String> {
+    fn upload_texture(&self, width: u32, height: u32, rgba: &[u8], top_down: bool) -> Result<GpuTexture, String> {
         // SAFETY: texture creation on our own context.
         unsafe {
             let id = self.gl.create_texture().map_err(|e| e.to_string())?;
@@ -536,7 +598,51 @@ impl GlPainter {
                 glow::UNSIGNED_BYTE,
                 glow::PixelUnpackData::Slice(Some(rgba)),
             );
-            Ok(GpuTexture { id, width, height })
+            Ok(GpuTexture { id, width, height, top_down, chroma: None, yuv: false, bt709: false, full: false })
+        }
+    }
+
+    fn upload_yuv_texture(
+        &self,
+        width: u32,
+        height: u32,
+        y_plane: &[u8],
+        uv_plane: &[u8],
+        matrix: YuvMatrix,
+    ) -> Result<GpuTexture, String> {
+        // SAFETY: texture creation on our own context.
+        unsafe {
+            let make = |internal: u32, w: i32, h: i32, data: &[u8]| -> Result<glow::Texture, String> {
+                let id = self.gl.create_texture().map_err(|e| e.to_string())?;
+                self.gl.bind_texture(glow::TEXTURE_2D, Some(id));
+                self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+                self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+                self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+                self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+                self.gl.tex_image_2d(
+                    glow::TEXTURE_2D, 0, internal as i32, w, h, 0,
+                    internal, glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(data)),
+                );
+                Ok(id)
+            };
+            let id = make(glow::LUMINANCE, width as i32, height as i32, y_plane)?;
+            let chroma = make(
+                glow::LUMINANCE_ALPHA,
+                (width / 2) as i32,
+                (height / 2) as i32,
+                uv_plane,
+            )?;
+            Ok(GpuTexture {
+                id,
+                width,
+                height,
+                top_down: true,
+                chroma: Some(chroma),
+                yuv: true,
+                bt709: matrix.bt709,
+                full: matrix.full_range,
+            })
         }
     }
 
@@ -623,7 +729,21 @@ impl GlPainter {
             };
             canvas.max_radius()
         };
-        DrawParams { width, height, radius, from_rect, to_rect }
+        DrawParams {
+            width,
+            height,
+            radius,
+            from_rect,
+            to_rect,
+            from_flip: if from.top_down { 0.0 } else { 1.0 },
+            to_flip: if to.top_down { 0.0 } else { 1.0 },
+            from_isyuv: if from.yuv { 1.0 } else { 0.0 },
+            to_isyuv: if to.yuv { 1.0 } else { 0.0 },
+            from_709: if from.bt709 { 1.0 } else { 0.0 },
+            to_709: if to.bt709 { 1.0 } else { 0.0 },
+            from_full: if from.full { 1.0 } else { 0.0 },
+            to_full: if to.full { 1.0 } else { 0.0 },
+        }
     }
 
     /// The one place uniforms are set and the quad is drawn. Shared by
@@ -683,6 +803,20 @@ impl GlPainter {
             );
             self.gl
                 .uniform_1_f32(locs.plane.as_ref(), scene.plane.as_f32());
+            self.gl.uniform_1_f32(locs.from_flip.as_ref(), params.from_flip);
+            self.gl.uniform_1_f32(locs.to_flip.as_ref(), params.to_flip);
+            self.gl.active_texture(glow::TEXTURE2);
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(from.chroma.unwrap_or(from.id)));
+            self.gl.uniform_1_i32(locs.from_yuvtex.as_ref(), 2);
+            self.gl.active_texture(glow::TEXTURE3);
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(to.chroma.unwrap_or(to.id)));
+            self.gl.uniform_1_i32(locs.to_yuvtex.as_ref(), 3);
+            self.gl.uniform_1_f32(locs.from_isyuv.as_ref(), params.from_isyuv);
+            self.gl.uniform_1_f32(locs.to_isyuv.as_ref(), params.to_isyuv);
+            self.gl.uniform_1_f32(locs.from_709.as_ref(), params.from_709);
+            self.gl.uniform_1_f32(locs.to_709.as_ref(), params.to_709);
+            self.gl.uniform_1_f32(locs.from_full.as_ref(), params.from_full);
+            self.gl.uniform_1_f32(locs.to_full.as_ref(), params.to_full);
             self.gl.uniform_2_f32_slice(
                 locs.origin.as_ref(),
                 &[scene.origin_px.0, scene.origin_px.1],
@@ -840,7 +974,12 @@ impl GlPainter {
             if let Some(tex) = self.textures.remove(&path) {
                 if let Ok(t) = Rc::try_unwrap(tex) {
                     // SAFETY: the texture is ours and no longer referenced.
-                    unsafe { self.gl.delete_texture(t.id) };
+                    unsafe {
+                        self.gl.delete_texture(t.id);
+                        if let Some(uv) = t.chroma {
+                            self.gl.delete_texture(uv);
+                        }
+                    }
                 }
             }
         }
@@ -865,6 +1004,16 @@ impl Locs {
             plane: get("u_plane"),
             origin: get("u_origin"),
             radius: get("u_radius"),
+            from_flip: get("u_from_flip"),
+            to_flip: get("u_to_flip"),
+            from_yuvtex: get("u_from_yuvtex"),
+            to_yuvtex: get("u_to_yuvtex"),
+            from_isyuv: get("u_from_isyuv"),
+            to_isyuv: get("u_to_isyuv"),
+            from_709: get("u_from_709"),
+            to_709: get("u_to_709"),
+            from_full: get("u_from_full"),
+            to_full: get("u_to_full"),
             output_size: get("u_output_size"),
             desktop_size: get("u_desktop_size"),
         }
