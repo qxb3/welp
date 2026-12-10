@@ -16,9 +16,58 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use serde_json::Value;
+
+/// How long a compositor query may run before it is killed. These commands
+/// answer in milliseconds; anything slower is hung, and a hung compositor CLI
+/// must not wedge the daemon's event loop.
+pub const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Run `program args…`, capturing output, and kill it after `timeout`.
+///
+/// `wait_with_output` runs on a helper thread so the deadline can be enforced
+/// with `recv_timeout`; on expiry the child is SIGKILLed by pid. The helper
+/// thread then finishes promptly (its pipes close with the child) and its
+/// result is simply dropped.
+fn run_capture_with(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Output, String> {
+    let child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run {program}: {e}"))?;
+    let pid = child.id();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(e)) => Err(format!("cannot run {program}: {e}")),
+        Err(_) => {
+            // SAFETY: `pid` is our just-spawned child; SIGKILL to a pid we own.
+            // A raced exit only makes the kill a no-op (ESRCH ignored).
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+            Err(format!(
+                "{program} timed out after {}ms",
+                timeout.as_millis()
+            ))
+        }
+    }
+}
+
+fn run_capture(program: &str, args: &[&str]) -> Result<Output, String> {
+    run_capture_with(program, args, QUERY_TIMEOUT)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Compositor {
@@ -57,10 +106,7 @@ impl Compositor {
             Compositor::Unknown => return Err("compositor not recognised".into()),
         };
 
-        let output = Command::new(program)
-            .args(args)
-            .output()
-            .map_err(|e| format!("cannot run {program}: {e}"))?;
+        let output = run_capture(program, args)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(format!(
@@ -88,7 +134,7 @@ impl Compositor {
             Compositor::Hyprland => ("hyprctl", &["cursorpos"]),
             _ => return None,
         };
-        let output = Command::new(program).args(args).output().ok()?;
+        let output = run_capture(program, args).ok()?;
         if !output.status.success() {
             return None;
         }
@@ -357,5 +403,29 @@ mod tests {
     #[test]
     fn unknown_compositor_never_spawns_anything() {
         assert!(Compositor::Unknown.query().is_err());
+    }
+
+    #[test]
+    fn capture_returns_fast_output() {
+        let out = run_capture_with("/bin/true", &[], Duration::from_secs(2)).unwrap();
+        assert!(out.status.success());
+    }
+
+    #[test]
+    fn capture_kills_a_hung_child_at_the_deadline() {
+        let started = std::time::Instant::now();
+        let err = run_capture_with("sleep", &["30"], Duration::from_millis(150)).unwrap_err();
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "hung child was not killed promptly"
+        );
+    }
+
+    #[test]
+    fn capture_reports_missing_program() {
+        let err = run_capture_with("welp-no-such-program-xyz", &[], Duration::from_secs(2))
+            .unwrap_err();
+        assert!(err.contains("cannot run"), "unexpected error: {err}");
     }
 }

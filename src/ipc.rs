@@ -9,10 +9,18 @@
 //!
 //! Values are percent-encoded so paths with spaces or newlines are safe.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::time::Duration;
+
+/// Upper bound on one request line. Requests carry a path and a few short
+/// parameters, so this is generous; the bound is applied while reading (see
+/// `read_request`), not after the whole line is already in memory.
+pub const MAX_REQUEST: u64 = 8192;
+/// Replies (status dumps included) get more room than requests.
+pub const MAX_REPLY: u64 = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
@@ -94,6 +102,19 @@ pub fn socket_path() -> Result<PathBuf, String> {
     Ok(runtime.join(format!("welp-{safe}.sock")))
 }
 
+/// Bind `path` with a owner-only umask for the duration of the call.
+///
+/// `umask` is process-global; this daemon is single-threaded at startup and
+/// the previous mask is restored immediately, so nothing else observes it.
+fn bind_socket(path: &std::path::Path) -> std::io::Result<UnixListener> {
+    // SAFETY: `umask` takes any mode value; restoring the old mask is exact.
+    let previous = unsafe { libc::umask(0o077) };
+    let result = UnixListener::bind(path);
+    // SAFETY: as above.
+    unsafe { libc::umask(previous) };
+    result
+}
+
 pub struct IpcListener {
     listener: UnixListener,
     path: PathBuf,
@@ -101,24 +122,42 @@ pub struct IpcListener {
 
 impl IpcListener {
     /// Take the socket for this session, failing if another daemon already owns it.
+    ///
+    /// The socket is created `0600` (owner-only): the umask is tightened around
+    /// the bind so there is no window where another local user could talk to
+    /// the daemon, and the mode is set explicitly afterwards as well.
+    ///
+    /// Stale-socket recovery: if the first bind reports the path taken, probe
+    /// it — a live listener answers and we refuse to start; a dead path is
+    /// removed and the bind retried exactly once, so a competing daemon that
+    /// won the race in between yields "already running", never a stolen path.
     pub fn bind() -> Result<IpcListener, String> {
         let path = socket_path()?;
-        if path.exists() {
-            // A live listener answers; a stale socket file does not.
-            match UnixStream::connect(&path) {
-                Ok(_) => {
+        let listener = match bind_socket(&path) {
+            Ok(listener) => listener,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                if UnixStream::connect(&path).is_ok() {
                     return Err(format!(
                         "another welp daemon is already running ({})",
                         path.display()
-                    ))
+                    ));
                 }
-                Err(_) => {
-                    let _ = std::fs::remove_file(&path);
-                }
+                let _ = std::fs::remove_file(&path);
+                bind_socket(&path).map_err(|e| {
+                    if UnixStream::connect(&path).is_ok() {
+                        format!(
+                            "another welp daemon is already running ({})",
+                            path.display()
+                        )
+                    } else {
+                        format!("cannot bind {}: {e}", path.display())
+                    }
+                })?
             }
-        }
-        let listener = UnixListener::bind(&path)
-            .map_err(|e| format!("cannot bind {}: {e}", path.display()))?;
+            Err(e) => return Err(format!("cannot bind {}: {e}", path.display())),
+        };
+        // Belt and braces: the umask should already have produced 0600.
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
         listener
             .set_nonblocking(true)
             .map_err(|e| format!("cannot configure listening socket: {e}"))?;
@@ -154,9 +193,11 @@ impl Drop for IpcListener {
 pub fn read_request(stream: &UnixStream) -> Option<Request> {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let mut line = String::new();
-    let mut reader = BufReader::new(stream);
+    // Bound the read itself, not just the result: `take` stops the kernel
+    // buffering unbounded input before the length check ever runs.
+    let mut reader = BufReader::new(stream.take(MAX_REQUEST + 1));
     reader.read_line(&mut line).ok()?;
-    if line.len() > 8192 {
+    if line.len() as u64 > MAX_REQUEST {
         return None;
     }
     Request::parse(&line)
@@ -186,7 +227,7 @@ pub fn call(line: &str) -> Result<String, String> {
         .map_err(|e| format!("cannot send request: {e}"))?;
     stream.flush().ok();
     let mut reply = String::new();
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(stream.take(MAX_REPLY + 1));
     reader
         .read_line(&mut reply)
         .map_err(|e| format!("cannot read reply: {e}"))?;
@@ -247,6 +288,41 @@ mod tests {
     fn all_bytes_round_trip() {
         let sample = "ünïcode ✓ /tmp/x.png\t=\"quoted\"";
         assert_eq!(decode(&encode(sample)).as_deref(), Some(sample));
+    }
+
+    #[test]
+    fn oversized_request_line_is_rejected_without_buffering_it_all() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let writer = std::thread::spawn(move || {
+            let _ = client.write_all(&vec![b'a'; 200_000]);
+        });
+        assert!(read_request(&server).is_none());
+        drop(writer.join());
+    }
+
+    #[test]
+    fn bind_is_owner_only_takes_stale_and_refuses_live() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("welp-ipc-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("XDG_RUNTIME_DIR", &dir);
+        std::env::set_var("WAYLAND_DISPLAY", "welp-test-display");
+
+        // A stale socket file (nobody listening) is taken over.
+        let path = socket_path().unwrap();
+        std::fs::write(&path, b"").unwrap();
+        let listener = IpcListener::bind().unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "socket must be owner-only");
+
+        // A second bind while the first lives is refused, not stolen.
+        assert!(IpcListener::bind().is_err());
+
+        drop(listener);
+        std::env::remove_var("XDG_RUNTIME_DIR");
+        std::env::remove_var("WAYLAND_DISPLAY");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
