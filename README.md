@@ -214,6 +214,12 @@ the frame that is current at that instant, and per-output sets animate only that
 - **Video** needs `ffmpeg` and `ffprobe` on `PATH` at runtime (on Arch: the `ffmpeg`
   package). Frames are decoded by a child `ffmpeg` process into a pipe; without it,
   `welp set clip.mp4` fails with that message and the current wallpaper stays up.
+- **Pre-rendered `.wvid`** (recommended for loops you play for hours): `welp render
+  clip.mp4 -o clip.wvid` transcodes once into a tile-delta NV12 container (only
+  changed 64×64 tiles are stored, zstd-compressed). Playback then runs with **no
+  ffmpeg process at all** — measured on a 4K60 clip at 1440p, total CPU drops from
+  ~1.2 cores (live decode) to ~0.15–0.2 cores, and mostly-static loops drop to
+  effectively idle (frames with no changed tiles are skipped without painting).
 - Per frame, backends re-upload pixels into the *existing* texture (no allocation
   churn) and the daemon wakes only on frame boundaries. Video decodes on a helper
   thread (VAAPI hardware decode where available, software fallback) scaled to your

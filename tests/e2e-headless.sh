@@ -217,6 +217,25 @@ echo "$cols" | grep -qw blue && echo "$cols" | grep -qw lime \
   && ok "mp4 animates and loops (blue+lime over >2 loops)" || bad "mp4 colours seen: $cols"
 note "cpu mp4 paint_us median: $(paint_us_median "$WORK/cpu-frames.log") µs"
 
+# Pre-rendered .wvid: render the mp4 fixture offline, then play it back
+# with no ffmpeg process at all (tile decompress + upload only).
+if "$WELP_BIN" render "$WORK/anim.mp4" -o "$WORK/anim.wvid" >/dev/null 2>&1; then
+  "$WELP_BIN" set "$WORK/anim.wvid" --transition fade --duration 200 >/dev/null
+  sleep 0.4
+  echo "$(status)" | grep -q "animated=anim.wvid" && ok "wvid: status animated=anim.wvid" || bad "wvid: status animated=anim.wvid ($(status))"
+  cols="$(sample_colours 8 0.3)"
+  echo "wvid samples: $cols"
+  echo "$cols" | grep -qw blue && echo "$cols" | grep -qw lime \
+    && ok "wvid animates (blue+lime seen)" || bad "wvid colours seen: $cols"
+  if pgrep -P "$DAEMON_PID" ffmpeg >/dev/null 2>&1; then
+    bad "wvid playback spawned an ffmpeg child"
+  else
+    ok "wvid playback has no ffmpeg child"
+  fi
+else
+  bad "welp render anim.mp4 -> anim.wvid failed"
+fi
+
 # Back to still: animation source (and its ffmpeg child) must be gone.
 "$WELP_BIN" set "$WORK/red.png" --transition wipe --duration 300 >/dev/null
 sleep 0.8

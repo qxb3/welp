@@ -18,6 +18,9 @@ USAGE
   welp status                      show backend, outputs and current settings
   welp ping                        check that the daemon is alive
   welp stop                        shut the daemon down
+  welp render <VIDEO> -o <OUT.wvid> [--scale 0..1]
+                                   pre-render a video/gif to a lightweight
+                                   tile-based .wvid loop (no decode at playback)
 
 DAEMON OPTIONS
   -b, --backend <auto|gl|vulkan|cpu>
@@ -69,6 +72,7 @@ enum Action {
     Daemon(DaemonConfig),
     Send(String),
     ListTransitions,
+    Render { input: PathBuf, output: PathBuf, scale: f32 },
     Help,
     Version,
 }
@@ -113,6 +117,18 @@ pub fn main() -> i32 {
         Ok(Action::ListTransitions) => {
             list_transitions();
             0
+        }
+        Ok(Action::Render { input, output, scale }) => {
+            match crate::anim::render(&input, &output, scale) {
+                Ok(summary) => {
+                    println!("{summary}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("welp: {e}");
+                    1
+                }
+            }
         }
         Err(e) => {
             eprintln!("welp: {e}\n");
@@ -175,6 +191,7 @@ fn parse(args: &[String]) -> Result<Action, String> {
     match command.as_str() {
         "daemon" | "run" => Ok(Action::Daemon(parse_daemon(rest)?)),
         "set" => parse_set(rest),
+        "render" | "transcode" => parse_render(rest),
         "list-transitions" | "list" => Ok(Action::ListTransitions),
         "status" => Ok(Action::Send("status".into())),
         "ping" => Ok(Action::Send("ping".into())),
@@ -183,6 +200,38 @@ fn parse(args: &[String]) -> Result<Action, String> {
         "-V" | "--version" | "version" => Ok(Action::Version),
         other => Err(format!("unknown command '{other}'")),
     }
+}
+
+fn parse_render(args: &[String]) -> Result<Action, String> {
+    let mut input: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut scale: f32 = 1.0;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" | "--output" => {
+                output = Some(PathBuf::from(value_at(args, &mut i)?));
+            }
+            "--scale" => {
+                let raw = value_at(args, &mut i)?;
+                scale = raw
+                    .parse::<f32>()
+                    .map_err(|_| format!("--scale '{raw}' is not a number"))?;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option '{other}' for render"));
+            }
+            other => {
+                if input.replace(PathBuf::from(other)).is_some() {
+                    return Err("render takes exactly one input".into());
+                }
+                i += 1;
+            }
+        }
+    }
+    let input = input.ok_or_else(|| "render needs an input video/gif".to_string())?;
+    let output = output.ok_or_else(|| "render needs -o <output.wvid>".to_string())?;
+    Ok(Action::Render { input, output, scale })
 }
 
 fn parse_daemon(args: &[String]) -> Result<DaemonConfig, String> {
@@ -414,6 +463,21 @@ mod tests {
         assert!(matches!(parse(&args("status")).unwrap(), Action::Send(_)));
         assert!(matches!(parse(&args("list-transitions")).unwrap(), Action::ListTransitions));
         assert!(parse(&args("bogus")).is_err());
+    }
+
+    #[test]
+    fn render_command_parses() {
+        let a = parse(&args("render /tmp/in.mp4 -o /tmp/out.wvid --scale 0.5")).unwrap();
+        match a {
+            Action::Render { input, output, scale } => {
+                assert_eq!(input, PathBuf::from("/tmp/in.mp4"));
+                assert_eq!(output, PathBuf::from("/tmp/out.wvid"));
+                assert_eq!(scale, 0.5);
+            }
+            _ => panic!("not a render action"),
+        }
+        assert!(parse(&args("render /tmp/in.mp4")).is_err());
+        assert!(parse(&args("render --bogus x -o y")).is_err());
     }
 
     #[test]

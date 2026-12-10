@@ -35,8 +35,18 @@ repaints only while a transition is running.
 .TP
 .BI set " IMAGE"
 Change the wallpaper, animated. Images may be PNG, JPEG or WebP; GIF and video
-files (mp4, mov, webm, m4v, mkv) loop as animated wallpapers. Video needs
-ffmpeg/ffprobe on PATH at runtime.
+files (mp4, mov, webm, m4v, mkv) loop as animated wallpapers, as do pre-rendered
+.B .wvid
+files (see
+.B render
+below). Video needs ffmpeg/ffprobe on PATH at runtime.
+.TP
+.BI render " VIDEO -o OUT.wvid [--scale 0..1]"
+Pre-render a video or GIF into a lightweight tile-delta NV12 container (changed
+64x64 tiles only, zstd-compressed). Playback of
+.B .wvid
+files needs no ffmpeg process and costs a fraction of the CPU of live decoding,
+especially for mostly-static loops.
 .TP
 .B list\-transitions
 List the built\-in transitions plus any

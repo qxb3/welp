@@ -38,7 +38,7 @@ pub fn is_animated(path: &Path) -> bool {
     match path.extension().and_then(|e| e.to_str()) {
         Some(ext) => {
             let ext = ext.to_ascii_lowercase();
-            matches!(ext.as_str(), "gif" | "mp4" | "mov" | "m4v" | "webm" | "mkv")
+            matches!(ext.as_str(), "gif" | "mp4" | "mov" | "m4v" | "webm" | "mkv" | "wvid")
         }
         None => false,
     }
@@ -220,40 +220,39 @@ impl Animation {
 
     /// The frame due at `now`, if it is newer than the last one returned.
     ///
-    /// GIF follows its authored timeline exactly. Video is decoder-driven:
-    /// whatever the newest decoded frame is gets presented and the clock
-    /// rebases to it, so a decoder slower than realtime (4K60 software
-    /// h264 manages ~40% here) plays at decode pace with frames dropped
-    /// by the capacity-1 channel — never accumulating catch-up debt.
+    /// GIF follows its authored timeline exactly. Video and .wvid are
+    /// decoder-driven through `present_latest`: whatever the newest
+    /// decoded frame is gets presented when due, and the clock rebases
+    /// to it, so a decoder slower than realtime plays at decode pace
+    /// with frames dropped — never accumulating catch-up debt.
     pub fn frame_at(&mut self, now: Instant) -> Result<Option<(u64, LiveFrame)>, String> {
-        match &mut self.source {
-            Source::Video(v) => {
-                // Schedule gate: the decoder thread runs ahead of realtime
-                // (it has buffers to fill), but presentation stays paced
-                // by the source clock. A frame more than one slot early is
-                // held in `pending`; a late frame rebases the clock so the
-                // daemon never bursts to catch up.
+        // Decoder-thread sources first: extract the newest frame without
+        // holding a borrow on self.source across the presentation step.
+        // Only drain the channel when nothing is held: replacing a held
+        // frame with newer ones on every poll starves the schedule gate
+        // forever (pending always lands ahead of due_seq + 1).
+        let thread_frame = match &mut self.source {
+            Source::Video(v) => Some(
                 if self.pending.is_none() {
-                    self.pending = v.try_recv_latest()?;
-                }
-                let elapsed = now.saturating_duration_since(self.start);
-                let (due_seq, _, _) = v.timing(elapsed);
-                let ready = self
-                    .pending
-                    .as_ref()
-                    .is_some_and(|(seq, _)| *seq <= due_seq + 1);
-                if ready {
-                    let (seq, image) = self.pending.take().expect("checked above");
-                    if seq < due_seq {
-                        let dur = v.frame_dur.mul_f64(seq as f64);
-                        self.start = now.checked_sub(dur).unwrap_or(self.start);
-                    }
-                    self.last_seq = Some(seq);
-                    Ok(Some((seq, image)))
+                    v.try_recv_latest().map(|l| (l, v.frame_dur))
                 } else {
-                    Ok(None)
-                }
-            }
+                    Ok((None, v.frame_dur))
+                },
+            ),
+            Source::Wvid(w) => Some(
+                if self.pending.is_none() {
+                    w.try_recv_latest().map(|l| (l, w.frame_dur))
+                } else {
+                    Ok((None, w.frame_dur))
+                },
+            ),
+            Source::Gif(_) => None,
+        };
+        if let Some(result) = thread_frame {
+            let (latest, frame_dur) = result?;
+            return self.present_latest(latest, frame_dur, now);
+        }
+        match &mut self.source {
             Source::Gif(g) => {
                 let elapsed = now.saturating_duration_since(self.start);
                 let (seq, _, _) = g.timing(elapsed);
@@ -264,6 +263,40 @@ impl Animation {
                 self.last_seq = Some(seq);
                 Ok(Some((seq, LiveFrame::Rgba(image))))
             }
+            _ => unreachable!("decoder-thread sources handled above"),
+        }
+    }
+
+    /// Schedule-gated presentation shared by the decoder-thread sources
+    /// (video and .wvid): the thread runs ahead of realtime, but frames
+    /// present only when due (one slot early tolerance); a late frame
+    /// rebases the clock so the daemon never bursts to catch up.
+    fn present_latest(
+        &mut self,
+        latest: Option<(u64, LiveFrame)>,
+        frame_dur: Duration,
+        now: Instant,
+    ) -> Result<Option<(u64, LiveFrame)>, String> {
+        if self.pending.is_none() {
+            self.pending = latest;
+        }
+        let elapsed = now.saturating_duration_since(self.start);
+        let step = frame_dur.as_nanos().max(1);
+        let due_seq = (elapsed.as_nanos() / step) as u64;
+        let ready = self
+            .pending
+            .as_ref()
+            .is_some_and(|(seq, _)| *seq <= due_seq + 1);
+        if ready {
+            let (seq, image) = self.pending.take().expect("checked above");
+            if seq < due_seq {
+                let dur = frame_dur.mul_f64(seq as f64);
+                self.start = now.checked_sub(dur).unwrap_or(self.start);
+            }
+            self.last_seq = Some(seq);
+            Ok(Some((seq, image)))
+        } else {
+            Ok(None)
         }
     }
 
@@ -286,10 +319,14 @@ impl Animation {
 enum Source {
     Gif(GifSource),
     Video(VideoSource),
+    Wvid(WvidSource),
 }
 
 impl Source {
     fn open(path: &Path, target: Option<(u32, u32)>, yuv: bool) -> Result<Option<Source>, String> {
+        if looks_like_wvid(path) {
+            return Ok(Some(Source::Wvid(WvidSource::open(path)?)));
+        }
         if is_gif(path) {
             Ok(GifSource::open(path, target)?.map(Source::Gif))
         } else {
@@ -305,6 +342,7 @@ impl Source {
         match self {
             Source::Gif(g) => g.timing(elapsed),
             Source::Video(v) => v.timing(elapsed),
+            Source::Wvid(w) => w.timing(elapsed),
         }
     }
 
@@ -312,6 +350,7 @@ impl Source {
         match self {
             Source::Gif(g) => g.width,
             Source::Video(v) => v.width,
+            Source::Wvid(w) => w.width,
         }
     }
 
@@ -319,6 +358,7 @@ impl Source {
         match self {
             Source::Gif(g) => g.height,
             Source::Video(v) => v.height,
+            Source::Wvid(w) => w.height,
         }
     }
 }
@@ -623,6 +663,55 @@ fn is_amd_node(node: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Launch one ffmpeg decode pass for an attempt: VAAPI hardware decode
+/// where offered (then CPU scale+download), software decode otherwise.
+/// Output is rawvideo on stdout: NV12 when `yuv`, RGBA when not.
+fn spawn_ffmpeg(
+    attempt: &DecodeAttempt,
+    path: &Path,
+    width: u32,
+    height: u32,
+    src_width: u32,
+    src_height: u32,
+    yuv: bool,
+) -> Option<std::process::Child> {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-v", "error"]);
+    match attempt {
+        DecodeAttempt::Vaapi { driver, device } => {
+            cmd.args(["-hwaccel", "vaapi", "-hwaccel_device"]).arg(device);
+            if let Some(driver) = driver {
+                cmd.env("LIBVA_DRIVER_NAME", driver);
+            }
+        }
+        DecodeAttempt::Software => {}
+    }
+    cmd.args(["-i"]).arg(path).args(["-map", "0:v:0", "-an"]);
+    if (width, height) != (src_width, src_height) {
+        // VAAPI leaves the CPU with download + software scale only:
+        // cap the filter-graph threads at 2 and use bilinear — at
+        // realtime pace that measured ~40% less CPU-seconds than the
+        // auto-threaded bicubic default (wallpaper content tolerates
+        // the slight softness). Software decode keeps both defaults.
+        if matches!(attempt, DecodeAttempt::Vaapi { .. }) {
+            cmd.args([
+                "-threads",
+                "2",
+                "-vf",
+                &format!("scale={width}:{height}:flags=bilinear"),
+            ]);
+        } else {
+            cmd.args(["-vf", &format!("scale={width}:{height}")]);
+        }
+    }
+    cmd.args(["-f", "rawvideo", "-pix_fmt", if yuv { "nv12" } else { "rgba" }, "pipe:1"]);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()
+}
+
 /// Decoder thread body: sequential ffmpeg passes, one frame at a time into
 /// a capacity-1 channel (blocking send = backpressure). Loops the file by
 /// respawning ffmpeg at EOF; sequences keep counting across loops. A pass
@@ -651,43 +740,9 @@ fn decode_loop(
     let mut attempt_idx = 0usize;
     while !stop.load(Ordering::Relaxed) {
         let attempt = &attempts[attempt_idx];
-        let mut cmd = Command::new("ffmpeg");
-        cmd.args(["-v", "error"]);
-        match attempt {
-            DecodeAttempt::Vaapi { driver, device } => {
-                cmd.args(["-hwaccel", "vaapi", "-hwaccel_device"]).arg(device);
-                if let Some(driver) = driver {
-                    cmd.env("LIBVA_DRIVER_NAME", driver);
-                }
-            }
-            DecodeAttempt::Software => {}
-        }
-        cmd.args(["-i"]).arg(&path).args(["-map", "0:v:0", "-an"]);
-        if (width, height) != (src_width, src_height) {
-            // VAAPI leaves the CPU with download + software scale only:
-            // cap the filter-graph threads at 2 and use bilinear — at
-            // realtime pace that measured ~40% less CPU-seconds than the
-            // auto-threaded bicubic default (wallpaper content tolerates
-            // the slight softness). Software decode keeps both defaults.
-            if matches!(attempt, DecodeAttempt::Vaapi { .. }) {
-                cmd.args([
-                    "-threads",
-                    "2",
-                    "-vf",
-                    &format!("scale={width}:{height}:flags=bilinear"),
-                ]);
-            } else {
-                cmd.args(["-vf", &format!("scale={width}:{height}")]);
-            }
-        }
-        cmd.args(["-f", "rawvideo", "-pix_fmt", if yuv { "nv12" } else { "rgba" }, "pipe:1"]);
-        let spawned = cmd
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn();
+        let spawned = spawn_ffmpeg(attempt, &path, width, height, src_width, src_height, yuv);
         let mut produced: u64 = 0;
-        if let Ok(mut child) = spawned {
+        if let Some(mut child) = spawned {
             let mut reader = BufReader::new(child.stdout.take().expect("stdout was piped"));
             let mut buf = vec![0u8; frame_bytes];
             while !stop.load(Ordering::Relaxed) {
@@ -744,6 +799,497 @@ fn decode_loop(
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Pre-rendered .wvid container
+// ---------------------------------------------------------------------------
+//
+// A .wvid file is a video/gif pre-rendered once (offline, with ffmpeg) into
+// display-size NV12 tiles: only tiles that meaningfully changed are stored
+// (LZ4), the rest are reconstructed from the previous frame at playback.
+// Runtime cost is then decompress-dirty-tiles + upload — no ffmpeg process,
+// no scale/convert pipeline per frame. Static stretches cost literally
+// nothing: frames with zero dirty tiles are skipped without a paint.
+
+const WVID_MAGIC: &[u8; 8] = b"WELPNV12";
+const WVID_VERSION: u32 = 2;
+const WVID_HEADER: u64 = 64;
+const WVID_TILE: u32 = 64;
+/// Mean per-byte absolute difference above which a tile counts as dirty.
+const TILE_DIRTY_THRESHOLD: f64 = 1.5;
+
+fn looks_like_wvid(path: &Path) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let mut magic = [0u8; 8];
+    f.read_exact(&mut magic).is_ok() && &magic == WVID_MAGIC
+}
+
+fn wvid_tile_dims(w: u32, h: u32, tile: u32, tx: u32, ty: u32) -> (u32, u32) {
+    (tile.min(w - tx * tile), tile.min(h - ty * tile))
+}
+
+/// Pack one NV12 tile (luma rows, then interleaved chroma rows) into a
+/// contiguous buffer for compression/storage.
+fn tile_raw(frame: &[u8], w: u32, h: u32, tx: u32, ty: u32, tile: u32) -> Vec<u8> {
+    let (tw, th) = wvid_tile_dims(w, h, tile, tx, ty);
+    let (x0, y0) = (tx * tile, ty * tile);
+    let mut out = Vec::with_capacity((tw * th * 3 / 2) as usize);
+    for row in 0..th {
+        let off = ((y0 + row) * w + x0) as usize;
+        out.extend_from_slice(&frame[off..off + tw as usize]);
+    }
+    let uv_base = (w * h) as usize;
+    for row in 0..th / 2 {
+        let off = uv_base + (((y0 / 2) + row) * w + x0) as usize;
+        out.extend_from_slice(&frame[off..off + tw as usize]);
+    }
+    out
+}
+
+fn scatter_tile(cur: &mut [u8], w: u32, h: u32, tx: u32, ty: u32, tile: u32, raw: &[u8]) {
+    let (tw, th) = wvid_tile_dims(w, h, tile, tx, ty);
+    let (x0, y0) = (tx * tile, ty * tile);
+    let mut src = 0usize;
+    for row in 0..th {
+        let off = ((y0 + row) * w + x0) as usize;
+        cur[off..off + tw as usize].copy_from_slice(&raw[src..src + tw as usize]);
+        src += tw as usize;
+    }
+    let uv_base = (w * h) as usize;
+    for row in 0..th / 2 {
+        let off = uv_base + (((y0 / 2) + row) * w + x0) as usize;
+        cur[off..off + tw as usize].copy_from_slice(&raw[src..src + tw as usize]);
+        src += tw as usize;
+    }
+}
+
+fn encode_wvid_frame(
+    frame: &[u8],
+    stored: &mut [u8],
+    w: u32,
+    h: u32,
+    tile: u32,
+) -> Vec<u8> {
+    let tiles_x = w.div_ceil(tile);
+    let tiles_y = h.div_ceil(tile);
+    let bitmap_len = ((tiles_x * tiles_y) as usize).div_ceil(8);
+    let mut out = vec![0u8; bitmap_len];
+    let mut body: Vec<u8> = Vec::new();
+    for ty in 0..tiles_y {
+        for tx in 0..tiles_x {
+            let raw = tile_raw(frame, w, h, tx, ty, tile);
+            let praw = tile_raw(stored, w, h, tx, ty, tile);
+            // Mean-only thresholds miss slow subtle motion (a thin moving
+            // edge changes few bytes by a lot); the fraction test catches
+            // it while ignoring encoder noise (rarely >1% of bytes by >16).
+            let (mut sum, mut big) = (0u64, 0u64);
+            for (a, b) in raw.iter().zip(&praw) {
+                let d = (*a as i32 - *b as i32).abs();
+                sum += d as u64;
+                if d > 16 {
+                    big += 1;
+                }
+            }
+            let n = raw.len().max(1) as f64;
+            let dirty = sum as f64 / n > TILE_DIRTY_THRESHOLD || big as f64 / n > 0.01;
+            if dirty {
+                let t = (ty * tiles_x + tx) as usize;
+                out[t / 8] |= 1 << (t % 8);
+                let comp = zstd::bulk::compress(&raw, 3).expect("zstd compress in-memory");
+                body.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+                body.extend_from_slice(&comp);
+                scatter_tile(stored, w, h, tx, ty, tile, &raw);
+            }
+        }
+    }
+    out.extend_from_slice(&body);
+    out
+}
+
+struct WvidPlayer {
+    frame_dur: Duration,
+    file: std::fs::File,
+    width: u32,
+    height: u32,
+    frame_count: u32,
+    tile: u32,
+    tiles_x: u32,
+    tiles_y: u32,
+    matrix: YuvMatrix,
+    index: Vec<(u64, u32)>,
+    cur: Vec<u8>,
+    cur_idx: i64,
+}
+
+impl WvidPlayer {
+    fn frame_dur(&self) -> Duration {
+        self.frame_dur
+    }
+
+    fn reconstruct(&mut self, seq: u64) -> Result<(LiveFrame, bool), String> {
+        use std::os::unix::fs::FileExt;
+        let idx = (seq % self.frame_count as u64) as usize;
+        if idx as i64 == self.cur_idx {
+            return Ok((self.current_frame(), false));
+        }
+        if (idx as i64) < self.cur_idx {
+            self.cur.iter_mut().for_each(|b| *b = 0);
+            self.cur_idx = -1;
+        }
+        let mut changed = false;
+        while (self.cur_idx + 1) as usize <= idx {
+            let f = (self.cur_idx + 1) as usize;
+            let (off, len) = self.index[f];
+            let mut payload = vec![0u8; len as usize];
+            self.file
+                .read_exact_at(&mut payload, off)
+                .map_err(|e| format!("cannot read .wvid frame {f}: {e}"))?;
+            let any = self.apply_payload(f, &payload)?;
+            if f == idx {
+                changed = any;
+            }
+            self.cur_idx = f as i64;
+        }
+        Ok((self.current_frame(), changed))
+    }
+
+    /// Decompress one frame payload's dirty tiles into `cur`. Tiles are
+    /// independent: decompression fans out over scoped threads (a full
+    /// 1440p frame is ~920 tiles; serial zstd calls capped presentation
+    /// near 48fps), scatter stays sequential.
+    fn apply_payload(&mut self, f: usize, payload: &[u8]) -> Result<bool, String> {
+        let bitmap_len = ((self.tiles_x * self.tiles_y) as usize).div_ceil(8);
+        let bitmap = &payload[..bitmap_len];
+        let mut jobs: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
+        let mut cursor = bitmap_len;
+        for ty in 0..self.tiles_y {
+            for tx in 0..self.tiles_x {
+                let t = (ty * self.tiles_x + tx) as usize;
+                if bitmap[t / 8] >> (t % 8) & 1 == 0 {
+                    continue;
+                }
+                let clen =
+                    u32::from_le_bytes(payload[cursor..cursor + 4].try_into().unwrap()) as usize;
+                cursor += 4;
+                jobs.push((t, cursor..cursor + clen));
+                cursor += clen;
+            }
+        }
+        if jobs.is_empty() {
+            return Ok(false);
+        }
+        let mut raws: Vec<Vec<u8>> = jobs
+            .iter()
+            .map(|(t, _)| {
+                let tx = (*t as u32) % self.tiles_x;
+                let ty = (*t as u32) / self.tiles_x;
+                let (tw, th) = wvid_tile_dims(self.width, self.height, self.tile, tx, ty);
+                vec![0u8; (tw * th * 3 / 2) as usize]
+            })
+            .collect();
+        let decompress = |jobs: &[(usize, std::ops::Range<usize>)],
+                          raws: &mut [Vec<u8>]|
+         -> Result<(), String> {
+            for ((_, range), buf) in jobs.iter().zip(raws.iter_mut()) {
+                let written = zstd::bulk::decompress_to_buffer(&payload[range.clone()], buf)
+                    .map_err(|e| format!("corrupt .wvid frame {f}: {e}"))?;
+                if written != buf.len() {
+                    return Err(format!("corrupt .wvid frame {f}: tile size mismatch"));
+                }
+            }
+            Ok(())
+        };
+        if jobs.len() >= 32 {
+            let chunk = jobs.len().div_ceil(4);
+            std::thread::scope(|scope| -> Result<(), String> {
+                let mut handles = Vec::new();
+                for (job_chunk, raw_chunk) in jobs.chunks(chunk).zip(raws.chunks_mut(chunk)) {
+                    handles.push(scope.spawn(move || decompress(job_chunk, raw_chunk)));
+                }
+                for h in handles {
+                    h.join().expect("wvid decompress worker panicked")?;
+                }
+                Ok(())
+            })?;
+        } else {
+            decompress(&jobs, &mut raws)?;
+        }
+        for ((t, _), raw) in jobs.iter().zip(raws.iter()) {
+            let tx = (*t as u32) % self.tiles_x;
+            let ty = (*t as u32) / self.tiles_x;
+            scatter_tile(&mut self.cur, self.width, self.height, tx, ty, self.tile, raw);
+        }
+        Ok(true)
+    }
+
+    fn current_frame(&self) -> LiveFrame {
+        LiveFrame::Nv12 {
+            width: self.width,
+            height: self.height,
+            data: Arc::new(self.cur.clone()),
+            matrix: self.matrix,
+        }
+    }
+}
+
+/// Playback handle: the player state lives on a decoder thread feeding a
+/// capacity-1 channel, exactly like the video path — the event loop only
+/// ever drains the newest frame.
+struct WvidSource {
+    width: u32,
+    height: u32,
+    frame_dur: Duration,
+    rx: std::sync::mpsc::Receiver<(u64, LiveFrame)>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WvidSource {
+    fn open(path: &Path) -> Result<WvidSource, String> {
+        use std::os::unix::fs::FileExt;
+        let file = std::fs::File::open(path)
+            .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+        let mut hdr = [0u8; 64];
+        file.read_exact_at(&mut hdr, 0)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        if &hdr[..8] != WVID_MAGIC {
+            return Err(format!("{} is not a .wvid file", path.display()));
+        }
+        let rd = |off: usize| u32::from_le_bytes(hdr[off..off + 4].try_into().unwrap());
+        if rd(8) != WVID_VERSION {
+            return Err(format!("{}: unsupported .wvid version {}", path.display(), rd(8)));
+        }
+        let (width, height, tile, count) = (rd(12), rd(16), rd(28), rd(32));
+        if width == 0 || height == 0 || count == 0 || tile == 0 {
+            return Err(format!("{}: empty .wvid file", path.display()));
+        }
+        let index_offset = u64::from_le_bytes(hdr[40..48].try_into().unwrap());
+        let index_offset = if index_offset == 0 { WVID_HEADER } else { index_offset };
+        let mut index_bytes = vec![0u8; count as usize * 12];
+        file.read_exact_at(&mut index_bytes, index_offset)
+            .map_err(|e| format!("cannot read {} index: {e}", path.display()))?;
+        let index: Vec<(u64, u32)> = index_bytes
+            .chunks_exact(12)
+            .map(|c| {
+                (
+                    u64::from_le_bytes(c[..8].try_into().unwrap()),
+                    u32::from_le_bytes(c[8..].try_into().unwrap()),
+                )
+            })
+            .collect();
+        let frame_dur = if count <= 1 {
+            Duration::from_secs(86_400)
+        } else {
+            Duration::from_micros(rd(24).max(1) as u64)
+        };
+        let flags = hdr[36];
+        let matrix = YuvMatrix { bt709: flags & 1 != 0, full_range: flags & 2 != 0 };
+        let player = WvidPlayer {
+            frame_dur,
+            file,
+            width,
+            height,
+            frame_count: count,
+            tile,
+            tiles_x: width.div_ceil(tile),
+            tiles_y: height.div_ceil(tile),
+            matrix,
+            index,
+            cur: vec![0u8; width as usize * height as usize * 3 / 2],
+            cur_idx: -1,
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        let handle = std::thread::spawn(move || wvid_loop(player, thread_stop, tx));
+        Ok(WvidSource {
+            width,
+            height,
+            frame_dur,
+            rx,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    fn timing(&self, elapsed: Duration) -> (u64, usize, Duration) {
+        let step = self.frame_dur.as_nanos().max(1);
+        let idx = elapsed.as_nanos() / step;
+        let until = Duration::from_nanos((step - elapsed.as_nanos() % step) as u64);
+        (idx as u64, 0, until)
+    }
+
+    fn try_recv_latest(&mut self) -> Result<Option<(u64, LiveFrame)>, String> {
+        let mut latest = None;
+        loop {
+            match self.rx.try_recv() {
+                Ok(item) => latest = Some(item),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return Err("wvid decoder thread exited".to_string())
+                }
+            }
+        }
+        Ok(latest)
+    }
+}
+
+impl Drop for WvidSource {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Player thread: reconstruct frames sequentially (tiles are independent
+/// within a frame; frames depend on the previous reconstruction), send
+/// only changed ones into the capacity-1 channel. Unchanged frames pace
+/// the loop by sleeping one frame duration instead of spinning.
+fn wvid_loop(
+    mut player: WvidPlayer,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    tx: std::sync::mpsc::SyncSender<(u64, LiveFrame)>,
+) {
+    use std::sync::atomic::Ordering;
+    let frame_dur = player.frame_dur();
+    let mut seq: u64 = 0;
+    while !stop.load(Ordering::Relaxed) {
+        let (frame, changed) = match player.reconstruct(seq) {
+            Ok(x) => x,
+            Err(_) => return,
+        };
+        if changed {
+            let mut pending = (seq, frame);
+            let mut sent = false;
+            while !stop.load(Ordering::Relaxed) {
+                match tx.try_send(pending) {
+                    Ok(()) => {
+                        sent = true;
+                        break;
+                    }
+                    Err(std::sync::mpsc::TrySendError::Full(item)) => {
+                        pending = item;
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
+                }
+            }
+            if !sent {
+                break;
+            }
+        } else {
+            std::thread::sleep(frame_dur.min(Duration::from_millis(100)));
+        }
+        seq += 1;
+    }
+}
+
+/// Pre-render a video/gif into a `.wvid` file: display-size NV12 tiles,
+/// only changed tiles stored (LZ4). Playback then needs no ffmpeg process
+/// and no per-frame decode — see `WvidSource`.
+pub fn render(input: &Path, output: &Path, scale: f32) -> Result<String, String> {
+    use std::io::{Seek, SeekFrom, Write};
+    if !(scale > 0.0 && scale <= 1.0) {
+        return Err("--scale must be in (0, 1]".to_string());
+    }
+    let (src_width, src_height, frame_dur, matrix) = probe(input)?;
+    let (mut width, mut height) = fit_dims(
+        src_width,
+        src_height,
+        Some((
+            ((src_width as f32 * scale).round() as u32).max(2),
+            ((src_height as f32 * scale).round() as u32).max(2),
+        )),
+    );
+    width = (width & !1).max(2);
+    height = (height & !1).max(2);
+    let attempts = decode_attempts();
+    let mut file = std::fs::File::create(output)
+        .map_err(|e| format!("cannot create {}: {e}", output.display()))?;
+    let mut header = [0u8; 64];
+    header[..8].copy_from_slice(WVID_MAGIC);
+    let put = |hdr: &mut [u8; 64], off: usize, v: u32| {
+        hdr[off..off + 4].copy_from_slice(&v.to_le_bytes())
+    };
+    put(&mut header, 8, WVID_VERSION);
+    put(&mut header, 12, width);
+    put(&mut header, 16, height);
+    put(&mut header, 20, 1_000_000);
+    put(&mut header, 24, frame_dur.as_micros().min(u32::MAX as u128) as u32);
+    put(&mut header, 28, WVID_TILE);
+    put(&mut header, 32, 0);
+    header[36] = (if matrix.bt709 { 1 } else { 0 }) | (if matrix.full_range { 2 } else { 0 });
+    file.write_all(&header).map_err(|e| format!("cannot write {}: {e}", output.display()))?;
+    let frame_bytes = width as usize * height as usize * 3 / 2;
+    let mut index: Vec<(u64, u32)> = Vec::new();
+    let mut stored = vec![0u8; frame_bytes];
+    let mut rendered = false;
+    for attempt in &attempts {
+        let Some(mut child) =
+            spawn_ffmpeg(attempt, input, width, height, src_width, src_height, true)
+        else {
+            continue;
+        };
+        let mut reader = BufReader::new(child.stdout.take().expect("stdout was piped"));
+        let start_pos = file
+            .stream_position()
+            .map_err(|e| format!("cannot write {}: {e}", output.display()))?;
+        let mut buf = vec![0u8; frame_bytes];
+        let mut produced: u64 = 0;
+        while reader.read_exact(&mut buf).is_ok() {
+            let payload = encode_wvid_frame(&buf, &mut stored, width, height, WVID_TILE);
+            let off = file
+                .stream_position()
+                .map_err(|e| format!("cannot write {}: {e}", output.display()))?;
+            file.write_all(&payload)
+                .map_err(|e| format!("cannot write {}: {e}", output.display()))?;
+            index.push((off, payload.len() as u32));
+            produced += 1;
+            if produced % 240 == 0 {
+                eprintln!("welp render: {produced} frames");
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        if produced > 0 {
+            rendered = true;
+            break;
+        }
+        file.seek(SeekFrom::Start(start_pos))
+            .map_err(|e| format!("cannot write {}: {e}", output.display()))?;
+        file.set_len(start_pos)
+            .map_err(|e| format!("cannot write {}: {e}", output.display()))?;
+        index.clear();
+        stored.iter_mut().for_each(|b| *b = 0);
+    }
+    if !rendered {
+        return Err(format!(
+            "no frames decoded from {} ({FFMPEG_HINT})",
+            input.display()
+        ));
+    }
+    let index_offset = file
+        .stream_position()
+        .map_err(|e| format!("cannot write {}: {e}", output.display()))?;
+    for (off, len) in &index {
+        file.write_all(&off.to_le_bytes())
+            .and_then(|_| file.write_all(&len.to_le_bytes()))
+            .map_err(|e| format!("cannot write {}: {e}", output.display()))?;
+    }
+    file.seek(SeekFrom::Start(40))
+        .and_then(|_| file.write_all(&index_offset.to_le_bytes()))
+        .and_then(|_| file.seek(SeekFrom::Start(32)))
+        .and_then(|_| file.write_all(&(index.len() as u32).to_le_bytes()))
+        .map_err(|e| format!("cannot write {}: {e}", output.display()))?;
+    let total = file.metadata().map(|m| m.len()).unwrap_or(0);
+    Ok(format!(
+        "rendered {} frames {width}x{height} -> {} ({total} bytes)",
+        index.len(),
+        output.display()
+    ))
 }
 
 /// `ffprobe` for (width, height, frame duration) of the first video stream.
@@ -1113,6 +1659,84 @@ mod tests {
         );
         let px = red.pixel(0, 0);
         assert!(px[0] > 200 && px[1] < 40 && px[2] < 40, "red decoded as {px:?}");
+    }
+
+    #[test]
+    fn tile_pack_scatter_roundtrip() {
+        let (w, h) = (128u32, 64u32);
+        let mut frame = vec![0u8; (w * h * 3 / 2) as usize];
+        for (i, b) in frame.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        let raw = tile_raw(&frame, w, h, 1, 0, 64);
+        assert_eq!(raw.len(), 64 * 64 * 3 / 2);
+        let mut back = vec![0u8; frame.len()];
+        scatter_tile(&mut back, w, h, 1, 0, 64, &raw);
+        // The scattered tile region must equal the original region.
+        let expect = tile_raw(&back, w, h, 1, 0, 64);
+        assert_eq!(raw, expect);
+        // Neighbouring tile untouched (still zero).
+        let neigh = tile_raw(&back, w, h, 0, 0, 64);
+        assert!(neigh.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn wvid_render_roundtrip_and_duplicate_skip() {
+        if Command::new("ffmpeg").arg("-version").output().is_err()
+            || Command::new("ffprobe").arg("-version").output().is_err()
+        {
+            eprintln!("skipping wvid test: ffmpeg unavailable");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("welp-wvid-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let segments = dir.join("segments.mp4");
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y", "-v", "error",
+                "-f", "lavfi", "-i", "color=c=red:s=64x64:r=10:d=1",
+                "-f", "lavfi", "-i", "color=c=blue:s=64x64:r=10:d=1",
+                "-filter_complex", "[0][1]concat=n=2:v=1:a=0,format=yuv420p",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            ])
+            .arg(&segments)
+            .status()
+            .unwrap();
+        assert!(status.success(), "ffmpeg fixture generation failed");
+        let wvid = dir.join("segments.wvid");
+        let summary = render(&segments, &wvid, 1.0).unwrap();
+        assert!(summary.contains("20 frames"), "{summary}");
+        let mut anim = Animation::open(&wvid, None, false).unwrap().expect("wvid animates");
+        let f0 = wait_frame(&mut anim);
+        assert!(matches!(f0.1, LiveFrame::Nv12 { .. }), "wvid frames are NV12");
+        assert!(f0.1.pixel(32, 32)[0] > 200, "expected red first, got {:?}", f0.1.pixel(32, 32));
+        let mut f = f0;
+        let mut saw_blue = false;
+        while f.0 < 25 {
+            f = wait_frame(&mut anim);
+            if f.1.pixel(32, 32)[2] > 200 {
+                saw_blue = true;
+                break;
+            }
+        }
+        assert!(saw_blue, "never saw blue (last seq {}, px {:?})", f.0, f.1.pixel(32, 32));
+
+        // Static clip: identical frames encode to zero dirty tiles and
+        // playback reports them as duplicates (no paint).
+        let solid = dir.join("solid.mp4");
+        let status = Command::new("ffmpeg")
+            .args(["-y", "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=64x64:r=10:d=1"])
+            .arg(&solid)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let solid_wvid = dir.join("solid.wvid");
+        render(&solid, &solid_wvid, 1.0).unwrap();
+        let mut anim = Animation::open(&solid_wvid, None, false).unwrap().expect("static wvid opens");
+        let _first = wait_frame(&mut anim);
+        let dup = anim.frame_at(anim.start + Duration::from_millis(350)).unwrap();
+        assert!(dup.is_none(), "static .wvid frame must be skipped as duplicate");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }
