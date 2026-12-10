@@ -397,8 +397,18 @@ impl VideoSource {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_stop = stop.clone();
         let thread_path = path.to_path_buf();
+        let attempts = decode_attempts();
         let handle = std::thread::spawn(move || {
-            decode_loop(thread_path, width, height, src_width, src_height, thread_stop, tx)
+            decode_loop(
+                thread_path,
+                width,
+                height,
+                src_width,
+                src_height,
+                attempts,
+                thread_stop,
+                tx,
+            )
         });
         Ok(VideoSource {
             width,
@@ -444,9 +454,61 @@ impl Drop for VideoSource {
     }
 }
 
+/// How one ffmpeg pass should be launched. Hardware decode first (VAAPI
+/// where available — software 4K60 h264 costs ~400% CPU at realtime pace,
+/// VAAPI-screened download+scale ~165%), then software as the floor.
+#[derive(Clone)]
+enum DecodeAttempt {
+    Vaapi { driver: Option<&'static str>, device: PathBuf },
+    Software,
+}
+
+/// Attempt ladder: radeonsi on AMD render nodes first (our own session
+/// exports LIBVA_DRIVER_NAME=nvidia, which must not be trusted blindly),
+/// then the inherited driver on every node, then pure software.
+fn decode_attempts() -> Vec<DecodeAttempt> {
+    let mut nodes: Vec<PathBuf> = std::fs::read_dir("/dev/dri")
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.starts_with("renderD"))
+                        .unwrap_or(false)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    nodes.sort();
+    let mut attempts = Vec::new();
+    for node in &nodes {
+        if is_amd_node(node) {
+            attempts.push(DecodeAttempt::Vaapi {
+                driver: Some("radeonsi"),
+                device: node.clone(),
+            });
+        }
+    }
+    for node in &nodes {
+        attempts.push(DecodeAttempt::Vaapi { driver: None, device: node.clone() });
+    }
+    attempts.push(DecodeAttempt::Software);
+    attempts
+}
+
+fn is_amd_node(node: &Path) -> bool {
+    let Some(name) = node.file_name().and_then(|n| n.to_str()) else { return false };
+    std::fs::read_to_string(format!("/sys/class/drm/{name}/device/vendor"))
+        .map(|v| v.trim() == "0x1002")
+        .unwrap_or(false)
+}
+
 /// Decoder thread body: sequential ffmpeg passes, one frame at a time into
 /// a capacity-1 channel (blocking send = backpressure). Loops the file by
-/// respawning ffmpeg at EOF; sequences keep counting across loops.
+/// respawning ffmpeg at EOF; sequences keep counting across loops. A pass
+/// that produces no frames advances to the next decode attempt (VAAPI
+/// driver/device mismatch is the common cause), with software last.
 #[allow(clippy::too_many_arguments)]
 fn decode_loop(
     path: PathBuf,
@@ -454,64 +516,85 @@ fn decode_loop(
     height: u32,
     src_width: u32,
     src_height: u32,
+    attempts: Vec<DecodeAttempt>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     tx: std::sync::mpsc::SyncSender<(u64, Arc<Image>)>,
 ) {
     use std::sync::atomic::Ordering;
     let frame_bytes = width as usize * height as usize * 4;
     let mut seq: u64 = 0;
+    let mut attempt_idx = 0usize;
     while !stop.load(Ordering::Relaxed) {
+        let attempt = &attempts[attempt_idx];
         let mut cmd = Command::new("ffmpeg");
-        cmd.args(["-v", "error", "-i"])
-            .arg(&path)
-            .args(["-map", "0:v:0", "-an"]);
+        cmd.args(["-v", "error"]);
+        match attempt {
+            DecodeAttempt::Vaapi { driver, device } => {
+                cmd.args(["-hwaccel", "vaapi", "-hwaccel_device"]).arg(device);
+                if let Some(driver) = driver {
+                    cmd.env("LIBVA_DRIVER_NAME", driver);
+                }
+            }
+            DecodeAttempt::Software => {}
+        }
+        cmd.args(["-i"]).arg(&path).args(["-map", "0:v:0", "-an"]);
         if (width, height) != (src_width, src_height) {
             cmd.args(["-vf", &format!("scale={width}:{height}")]);
         }
         cmd.args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"]);
-        let mut child = match cmd
+        let spawned = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(_) => return,
-        };
-        let mut reader = BufReader::new(child.stdout.take().expect("stdout was piped"));
-        let mut buf = vec![0u8; frame_bytes];
-        while !stop.load(Ordering::Relaxed) {
-            match reader.read_exact(&mut buf) {
-                Ok(()) => {}
-                Err(_) => break,
-            }
-            let image = Arc::new(Image {
-                width,
-                height,
-                rgba: std::mem::replace(&mut buf, vec![0u8; frame_bytes]),
-            });
-            let mut pending = (seq, image);
-            let mut sent = false;
+            .spawn();
+        let mut produced: u64 = 0;
+        if let Ok(mut child) = spawned {
+            let mut reader = BufReader::new(child.stdout.take().expect("stdout was piped"));
+            let mut buf = vec![0u8; frame_bytes];
             while !stop.load(Ordering::Relaxed) {
-                match tx.try_send(pending) {
-                    Ok(()) => {
-                        sent = true;
-                        break;
-                    }
-                    Err(std::sync::mpsc::TrySendError::Full(item)) => {
-                        pending = item;
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
+                match reader.read_exact(&mut buf) {
+                    Ok(()) => {}
+                    Err(_) => break,
                 }
+                let image = Arc::new(Image {
+                    width,
+                    height,
+                    rgba: std::mem::replace(&mut buf, vec![0u8; frame_bytes]),
+                });
+                let mut pending = (seq, image);
+                let mut sent = false;
+                while !stop.load(Ordering::Relaxed) {
+                    match tx.try_send(pending) {
+                        Ok(()) => {
+                            sent = true;
+                            break;
+                        }
+                        Err(std::sync::mpsc::TrySendError::Full(item)) => {
+                            pending = item;
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
+                    }
+                }
+                if !sent {
+                    break;
+                }
+                seq += 1;
+                produced += 1;
             }
-            if !sent {
-                break;
-            }
-            seq += 1;
+            let _ = child.kill();
+            let _ = child.wait();
         }
-        let _ = child.kill();
-        let _ = child.wait();
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if produced == 0 {
+            if attempt_idx + 1 < attempts.len() {
+                attempt_idx += 1;
+            } else {
+                return;
+            }
+        }
     }
 }
 

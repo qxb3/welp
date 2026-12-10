@@ -130,9 +130,11 @@ pub struct VkPainter {
     live: HashMap<PathBuf, (u64, std::sync::Arc<crate::imageutil::Image>)>,
     /// Size-changed textures awaiting an idle device before destruction.
     retired: Vec<Rc<Texture>>,
-    /// Reused staging buffer for frame uploads: (buffer, memory, capacity).
-    /// Allocating host memory per video frame is a measurable stall.
-    staging_cache: Option<(vk::Buffer, vk::DeviceMemory, u64)>,
+    /// Reused staging buffer for frame uploads, persistently mapped:
+    /// (buffer, memory, capacity, mapped pointer). Allocating or mapping
+    /// host memory per video frame is a measurable stall; the memory is
+    /// HOST_COHERENT so no flush is needed between frames.
+    staging_cache: Option<(vk::Buffer, vk::DeviceMemory, u64, *mut u8)>,
     windows: HashMap<usize, Window>,
     info: String,
 }
@@ -406,7 +408,8 @@ impl VkPainter {
             for texture in textures.drain(..) {
                 self.destroy_texture(texture);
             }
-            if let Some((buffer, memory, _)) = self.staging_cache.take() {
+            if let Some((buffer, memory, _, _ptr)) = self.staging_cache.take() {
+                self.device.unmap_memory(memory);
                 self.device.destroy_buffer(buffer, None);
                 self.device.free_memory(memory, None);
             }

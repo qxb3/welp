@@ -167,31 +167,41 @@ impl VkPainter {
         // SAFETY: module contract (see mod.rs) — every object touched
         // is owned by this painter and the device outlives it.
         unsafe {
-            // Reuse the staging buffer across frames (grow-only): a fresh
-            // vkAllocateMemory per video frame is a driver-level stall.
-            let (staging, staging_memory) = match self.staging_cache {
-                Some((buffer, memory, cap)) if cap >= size => (buffer, memory),
-                Some((buffer, memory, _)) => {
+            // Reuse the (persistently mapped) staging buffer across frames
+            // (grow-only): a fresh vkAllocateMemory/map per video frame is
+            // a driver-level stall. HOST_COHERENT memory needs no flush.
+            let staging = match self.staging_cache {
+                Some((buffer, _, cap, ptr)) if cap >= size => {
+                    let _ = buffer;
+                    (buffer, ptr)
+                }
+                Some((buffer, memory, _, _ptr)) => {
+                    self.device.unmap_memory(memory);
                     self.device.destroy_buffer(buffer, None);
                     self.device.free_memory(memory, None);
-                    let fresh =
+                    let (b, m) =
                         self.create_host_buffer(size, vk::BufferUsageFlags::TRANSFER_SRC)?;
-                    self.staging_cache = Some((fresh.0, fresh.1, size));
-                    fresh
+                    let ptr = self
+                        .device
+                        .map_memory(m, 0, size, vk::MemoryMapFlags::empty())
+                        .map_err(|e| format!("vkMapMemory: {e}"))? as *mut u8;
+                    self.staging_cache = Some((b, m, size, ptr));
+                    (b, ptr)
                 }
                 None => {
-                    let fresh =
+                    let (b, m) =
                         self.create_host_buffer(size, vk::BufferUsageFlags::TRANSFER_SRC)?;
-                    self.staging_cache = Some((fresh.0, fresh.1, size));
-                    fresh
+                    let ptr = self
+                        .device
+                        .map_memory(m, 0, size, vk::MemoryMapFlags::empty())
+                        .map_err(|e| format!("vkMapMemory: {e}"))? as *mut u8;
+                    self.staging_cache = Some((b, m, size, ptr));
+                    (b, ptr)
                 }
-            };
-            let ptr = self
-                .device
-                .map_memory(staging_memory, 0, size, vk::MemoryMapFlags::empty())
-                .map_err(|e| format!("vkMapMemory: {e}"))? as *mut u8;
+            }
+            .0;
+            let ptr = self.staging_cache.map(|(_, _, _, p)| p).expect("just set");
             std::ptr::copy_nonoverlapping(image.rgba.as_ptr(), ptr, size as usize);
-            self.device.unmap_memory(staging_memory);
             let cmd = self.one_shot_begin()?;
             self.device.cmd_pipeline_barrier(
                 cmd,
