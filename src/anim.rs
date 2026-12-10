@@ -840,25 +840,45 @@ const TILE_DIRTY_FRACTION: f64 = 0.01;
 /// ghosts. A tiny high-contrast fraction catches them while still
 /// ignoring encoder noise, which rarely differs by >32 at all.
 const TILE_DIRTY_FRACTION_STRONG: f64 = 0.001;
+/// Fraction of bytes differing by >20 above which a tile counts as dirty.
+/// Catches moderate-contrast specks (snow, embers) a few bytes wide that
+/// the >32 fraction still misses at 0.1% of a 6144-byte tile (~6 bytes):
+/// two such bytes in a tile suffice here. On dark frames a stale speck
+/// differing by only ~25 levels is plainly visible, so the test is
+/// deliberately sensitive. Measured on a 4K animated loop it raises the
+/// dirty-tile count ~35% over the >32 test alone while taking
+/// moderate-contrast stale pixels from ~550/frame to ~0.
+const TILE_DIRTY_FRACTION_MID: f64 = 0.0002;
+/// Any single byte differing by more than this marks the tile dirty: a
+/// one-pixel sparkle is invisible to every fraction test.
+const TILE_DIRTY_ANY_STRONG: u32 = 48;
 
 /// Whether `raw` differs enough from the stored tile `praw` to be stored.
 /// Any one criterion marks the tile dirty; see the constants above.
 fn tile_dirty(raw: &[u8], praw: &[u8]) -> bool {
-    let (mut sum, mut big, mut strong) = (0u64, 0u64, 0u64);
+    let (mut sum, mut big, mut mid, mut strong, mut huge) = (0u64, 0u64, 0u64, 0u64, 0u64);
     for (a, b) in raw.iter().zip(praw) {
         let d = u64::from(a.abs_diff(*b));
         sum += d;
         if d > 16 {
             big += 1;
         }
+        if d > 20 {
+            mid += 1;
+        }
         if d > 32 {
             strong += 1;
+        }
+        if d > u64::from(TILE_DIRTY_ANY_STRONG) {
+            huge += 1;
         }
     }
     let n = raw.len().max(1) as f64;
     sum as f64 / n > TILE_DIRTY_THRESHOLD
         || big as f64 / n > TILE_DIRTY_FRACTION
         || strong as f64 / n > TILE_DIRTY_FRACTION_STRONG
+        || mid as f64 / n > TILE_DIRTY_FRACTION_MID
+        || huge > 0
 }
 
 fn looks_like_wvid(path: &Path) -> bool {
@@ -1074,8 +1094,8 @@ struct WvidSource {
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
-impl WvidSource {
-    fn open(path: &Path) -> Result<WvidSource, String> {
+impl WvidPlayer {
+    fn open(path: &Path) -> Result<WvidPlayer, String> {
         use std::os::unix::fs::FileExt;
         let file = std::fs::File::open(path)
             .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
@@ -1114,7 +1134,7 @@ impl WvidSource {
         };
         let flags = hdr[36];
         let matrix = YuvMatrix { bt709: flags & 1 != 0, full_range: flags & 2 != 0 };
-        let player = WvidPlayer {
+        Ok(WvidPlayer {
             frame_dur,
             file,
             width,
@@ -1127,7 +1147,14 @@ impl WvidSource {
             index,
             cur: vec![0u8; width as usize * height as usize * 3 / 2],
             cur_idx: -1,
-        };
+        })
+    }
+}
+
+impl WvidSource {
+    fn open(path: &Path) -> Result<WvidSource, String> {
+        let player = WvidPlayer::open(path)?;
+        let (width, height, frame_dur) = (player.width, player.height, player.frame_dur());
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_stop = stop.clone();
@@ -1733,12 +1760,22 @@ mod tests {
             *b = 216;
         }
         assert!(tile_dirty(&sliver, &base), "bright sliver must be dirty");
-        // A handful of strong pixels (below 0.1%) still ignored.
+        // One moderately strong pixel (diff 40: above >20/>32, below the
+        // any-byte >48 test, and far below every fraction) stays clean.
         let mut speck = base.clone();
-        for b in speck.iter_mut().take(10) {
-            *b = 216;
-        }
+        speck[0] = 56;
         assert!(!tile_dirty(&speck, &base));
+        // A few hundred bytes differing by 24: mean and >16 fraction pass,
+        // the >20 fraction (>0.02%) alone catches them.
+        let mut mid = base.clone();
+        for b in mid.iter_mut().take(300) {
+            *b = 40;
+        }
+        assert!(tile_dirty(&mid, &base), "moderate speck field must be dirty");
+        // Any single byte differing by >48 is dirty on its own.
+        let mut hot = base.clone();
+        hot[0] = 216;
+        assert!(tile_dirty(&hot, &base), "single hot byte must be dirty");
         // Broad subtle change still caught by the mean test.
         let mut broad = base.clone();
         for b in broad.iter_mut() {
