@@ -1,0 +1,156 @@
+//! Painting: drawing outputs at the shared clock's progress, dirty
+//! tracking and transition completion. Split out of `mod.rs` (state,
+//! event loop, IPC) — as a submodule it can still see private fields.
+
+use super::*;
+
+impl Daemon {
+    /// Draw one output at the current progress of the shared clock.
+    pub(super) fn paint_output(&mut self, idx: usize) {
+        if idx >= self.outputs.len() {
+            return;
+        }
+        {
+            let out = &self.outputs[idx];
+            if !out.configured || out.size.0 == 0 || out.size.1 == 0 {
+                return;
+            }
+        }
+
+        let now = Instant::now();
+        let out = &self.outputs[idx];
+        let Some(to) = out.pending.clone().or_else(|| out.displayed.clone()) else {
+            return;
+        };
+        let from = if out.pending.is_some() { out.displayed.clone() } else { None };
+        let (progress, time) = match &self.transition {
+            Some(tl) => (
+                tl.progress(now),
+                now.saturating_duration_since(tl.start).as_secs_f32(),
+            ),
+            None => (1.0, 0.0),
+        };
+        let geom = self.geom_for(out);
+        let scene = Scene {
+            from: from.as_deref(),
+            to: &to,
+            progress,
+            transition: &self.transition_name,
+            time,
+            geom,
+            desktop_size: self.desktop,
+            plane: self.plane,
+            origin_px: self.origin_px,
+        };
+
+        // Debug aid: snapshot the frame once per 25% of the transition.
+        let bucket = (progress.clamp(0.0, 1.0) * 4.0).floor() as i32;
+        let dump = self.dump_dir.as_ref().and_then(|dir| {
+            let out = &self.outputs[idx];
+            if bucket > out.last_dump_bucket {
+                Some(dir.join(format!("{}-p{:03}.png", out.label(), bucket * 25)))
+            } else {
+                None
+            }
+        });
+
+        // Timestamp before the draw, and the draw's own cost after it: pacing and
+        // per-frame backend cost then come out of one log.
+        let frame_ns = if self.frame_log.is_some() {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+
+        let animating = self.transition.is_some();
+        let out = &mut self.outputs[idx];
+        if animating && out.callback_since.is_none() {
+            out.surface.frame(&self.qh, OutputId(out.id));
+            out.callback_since = Some(now);
+        }
+        if dump.is_some() {
+            out.last_dump_bucket = bucket;
+        }
+
+        let paint_start = std::time::Instant::now();
+        let painted = self.painter.paint(out.id, &scene, dump.as_deref());
+        let paint_us = paint_start.elapsed().as_micros();
+        match painted {
+            Ok(Some(buffer)) => {
+                let (bw, bh) = geom.buffer_size();
+                out.surface.attach(Some(&buffer), 0, 0);
+                out.surface.damage_buffer(0, 0, bw, bh);
+                out.surface.commit();
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("welp: paint failed: {e}"),
+        }
+        out.needs_paint = false;
+        let label = self.outputs[idx].label();
+
+        if let Some(path) = &self.frame_log {
+            use std::io::Write as _;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = writeln!(f, "{label}\t{frame_ns}\t{progress:.4}\t{paint_us}");
+            }
+        }
+    }
+
+    pub(super) fn paint_dirty(&mut self) {
+        for idx in 0..self.outputs.len() {
+            if self.outputs[idx].needs_paint {
+                self.paint_output(idx);
+            }
+        }
+    }
+
+    pub(super) fn finish_transition(&mut self) {
+        for out in &mut self.outputs {
+            if let Some(pending) = out.pending.take() {
+                out.displayed = Some(pending);
+            }
+        }
+        self.transition = None;
+    }
+
+    /// Drive the animation from wall-clock time. Callbacks normally call
+    /// [`Daemon::paint_output`] directly; this is the safety net for compositors that
+    /// stop sending frame callbacks (for example when the surface is occluded).
+    pub(super) fn tick(&mut self) {
+        let now = Instant::now();
+        match self.transition {
+            None => self.paint_dirty(),
+            Some(tl) => {
+                let done = tl.is_done(now);
+                if done {
+                    for out in &mut self.outputs {
+                        out.needs_paint = true;
+                    }
+                }
+                for idx in 0..self.outputs.len() {
+                    let out = &self.outputs[idx];
+                    if !out.configured {
+                        continue;
+                    }
+                    let stalled = match out.callback_since {
+                        Some(since) => now.saturating_duration_since(since) > Duration::from_millis(50),
+                        None => true,
+                    };
+                    if out.needs_paint || stalled {
+                        self.paint_output(idx);
+                    }
+                }
+                if done {
+                    self.finish_transition();
+                }
+            }
+        }
+    }
+}
