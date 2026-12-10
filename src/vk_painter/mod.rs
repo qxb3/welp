@@ -123,7 +123,13 @@ pub struct VkPainter {
     shaders: ShaderLibrary,
     /// Fragment modules keyed by source hash; kept for the life of the painter.
     modules: HashMap<u64, vk::ShaderModule>,
-    textures: HashMap<PathBuf, Rc<Texture>>,
+    /// Textures by (path, frame sequence): 0 = decoded still, animated
+    /// sources use their live sequence (reused in place, see texture.rs).
+    textures: HashMap<(PathBuf, u64), Rc<Texture>>,
+    /// Current decoded frame per animated path, pushed by the daemon.
+    live: HashMap<PathBuf, (u64, Rc<crate::imageutil::Image>)>,
+    /// Size-changed textures awaiting an idle device before destruction.
+    retired: Vec<Rc<Texture>>,
     windows: HashMap<usize, Window>,
     info: String,
 }
@@ -362,6 +368,8 @@ impl VkPainter {
             shaders,
             modules: HashMap::new(),
             textures: HashMap::new(),
+            live: HashMap::new(),
+            retired: Vec::new(),
             windows: HashMap::new(),
             info: format!("Vulkan / {gpu_name}"),
         })
@@ -384,12 +392,14 @@ impl VkPainter {
                 self.device.destroy_shader_module(module, None);
             }
             self.device.destroy_shader_module(self.vertex_module, None);
-            let textures: Vec<Texture> = self
+            let mut textures: Vec<Texture> = self
                 .textures
                 .drain()
-                .filter_map(|(_, t)| Rc::try_unwrap(t).ok())
+                .map(|(_, t)| t)
+                .chain(self.retired.drain(..))
+                .filter_map(|t| Rc::try_unwrap(t).ok())
                 .collect();
-            for texture in textures {
+            for texture in textures.drain(..) {
                 self.destroy_texture(texture);
             }
             self.device.destroy_sampler(self.sampler, None);

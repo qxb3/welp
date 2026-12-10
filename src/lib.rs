@@ -12,6 +12,7 @@
 //!   `wl_surface` per output. The Vulkan one is behind the `vulkan` feature, on by
 //!   default; without it the binary has no `ash`/`shaderc` dependency at all.
 
+pub mod anim;
 pub mod cli;
 pub mod cpu_painter;
 pub mod daemon;

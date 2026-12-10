@@ -19,6 +19,7 @@
 //!   backends and `resolve` (must be a built-in) on CPU.
 
 use std::path::Path;
+use std::rc::Rc;
 
 use wayland_client::protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface};
 #[cfg(feature = "vulkan")]
@@ -28,6 +29,7 @@ use wayland_client::QueueHandle;
 use crate::cpu_painter::CpuPainter;
 use crate::daemon::Daemon;
 use crate::gl_painter::{GlPainter, OutputGeom, Scene};
+use crate::imageutil::Image;
 use crate::transition::{Canvas, Plane};
 #[cfg(feature = "vulkan")]
 use crate::vk_painter::VkPainter;
@@ -63,6 +65,10 @@ pub trait Painter {
         desktop: (f32, f32),
         plane: Plane,
     ) -> Result<(), String>;
+    /// Push a newly decoded animation frame for `path`. The next paint of
+    /// that path must show this frame; backends reuse the previous frame's
+    /// texture storage when the size is unchanged.
+    fn set_live_frame(&mut self, path: &Path, seq: u64, image: Rc<Image>);
     /// Check a transition can run on this backend, without drawing.
     fn validate_transition(&mut self, name: &str) -> Result<(), String>;
     /// Drop one output's surface/window (hot-unplug).
@@ -115,6 +121,10 @@ impl Painter for GlPainter {
         _plane: Plane,
     ) -> Result<(), String> {
         <GlPainter>::prepare(self, path)
+    }
+
+    fn set_live_frame(&mut self, path: &Path, seq: u64, image: Rc<Image>) {
+        <GlPainter>::set_live_frame(self, path, seq, image)
     }
 
     fn validate_transition(&mut self, name: &str) -> Result<(), String> {
@@ -181,6 +191,10 @@ impl Painter for VkPainter {
         <VkPainter>::prepare(self, path)
     }
 
+    fn set_live_frame(&mut self, path: &Path, seq: u64, image: Rc<Image>) {
+        <VkPainter>::set_live_frame(self, path, seq, image)
+    }
+
     fn validate_transition(&mut self, name: &str) -> Result<(), String> {
         <VkPainter>::preflight(self, name)
     }
@@ -241,6 +255,10 @@ impl Painter for CpuPainter {
         };
         let (w, h) = canvas.source_size();
         <CpuPainter>::prepare(self, path, w, h)
+    }
+
+    fn set_live_frame(&mut self, path: &Path, seq: u64, image: Rc<Image>) {
+        <CpuPainter>::set_live_frame(self, path, seq, image)
     }
 
     fn validate_transition(&mut self, name: &str) -> Result<(), String> {

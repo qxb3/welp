@@ -2,6 +2,8 @@
 //! tracking and transition completion. Split out of `mod.rs` (state,
 //! event loop, IPC) — as a submodule it can still see private fields.
 
+use std::path::Path;
+
 use super::*;
 
 impl Daemon {
@@ -31,6 +33,15 @@ impl Daemon {
             None => (1.0, 0.0),
         };
         let geom = self.geom_for(out);
+        // Animated sources: push the frame due now (no-op for stills and
+        // for animated paths whose frame has not advanced).
+        {
+            let mut paths: Vec<&Path> = vec![to.as_path()];
+            if let Some(f) = &from {
+                paths.push(f.as_path());
+            }
+            self.refresh_animation_paths(now, &paths);
+        }
         let scene = Scene {
             from: from.as_deref(),
             to: &to,
@@ -118,6 +129,7 @@ impl Daemon {
             }
         }
         self.transition = None;
+        self.prune_animations();
     }
 
     /// Drive the animation from wall-clock time. Callbacks normally call
@@ -125,6 +137,19 @@ impl Daemon {
     /// stop sending frame callbacks (for example when the surface is occluded).
     pub(super) fn tick(&mut self) {
         let now = Instant::now();
+        // Animated wallpapers advance on their own clock even when nothing
+        // else wakes the loop; repaint whichever outputs show a new frame.
+        let changed = self.advance_animations(now);
+        if !changed.is_empty() {
+            for out in &mut self.outputs {
+                let hit = |p: &Option<PathBuf>| {
+                    p.as_ref().map(|p| changed.contains(p)).unwrap_or(false)
+                };
+                if hit(&out.displayed) || hit(&out.pending) {
+                    out.needs_paint = true;
+                }
+            }
+        }
         match self.transition {
             None => self.paint_dirty(),
             Some(tl) => {

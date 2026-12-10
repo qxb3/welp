@@ -183,6 +183,10 @@ pub struct Daemon {
     /// When `WELP_FRAME_LOG=<file>` is set, one line per painted frame is appended
     /// (`label`, monotonic nanoseconds, progress) for pacing measurements.
     frame_log: Option<PathBuf>,
+    /// Running animated wallpapers by path (GIF/video), started on demand.
+    animations: HashMap<PathBuf, crate::anim::Animation>,
+    /// Paths whose animation failed to open/decode; not retried until set again.
+    anim_failed: std::collections::HashSet<PathBuf>,
 }
 
 impl Daemon {
@@ -284,6 +288,8 @@ impl Daemon {
             exit: false,
             dump_dir: std::env::var_os("WELP_DUMP_FRAMES").map(PathBuf::from),
             frame_log: std::env::var_os("WELP_FRAME_LOG").map(PathBuf::from),
+            animations: HashMap::new(),
+            anim_failed: std::collections::HashSet::new(),
         };
 
         if daemon.output_manager.is_none() {
@@ -370,6 +376,10 @@ impl Daemon {
         let path = normalize_path(path)?;
         let name = transition.unwrap_or_else(|| self.transition_name.clone());
         self.painter.validate_transition(&name)?;
+        // Open an animated wallpaper (if any) before mutating outputs, so a
+        // missing ffmpeg or an undecodable file fails the `set` cleanly and
+        // the current wallpaper stays up.
+        self.ensure_animation_fresh(&path)?;
         let duration = duration.map(Duration::from_millis).unwrap_or(self.duration);
         let easing = easing.unwrap_or(self.easing);
         self.plane = plane.unwrap_or(self.plane);
@@ -420,6 +430,7 @@ impl Daemon {
             }
         }
         self.paint_dirty();
+        self.prune_animations();
 
         let labels: Vec<String> = targets
             .iter()
@@ -462,7 +473,7 @@ impl Daemon {
                     })
                     .collect();
                 format!(
-                    "ok backend={} renderer={} outputs={} transition={} duration={}ms easing={} plane={} origin={} desktop={}x{} layout={}",
+                    "ok backend={} renderer={} outputs={} transition={} duration={}ms easing={} plane={} origin={} desktop={}x{} layout={} animated={}",
                     self.painter.backend_name(),
                     self.painter.info(),
                     outputs.join(", "),
@@ -474,6 +485,19 @@ impl Daemon {
                     self.desktop.0,
                     self.desktop.1,
                     self.layout_source,
+                    if self.animations.is_empty() {
+                        "no".to_string()
+                    } else {
+                        self.animations
+                            .keys()
+                            .map(|p| {
+                                p.file_name()
+                                    .map(|f| f.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| p.display().to_string())
+                            })
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    },
                 )
             }
             "set" => {
@@ -575,7 +599,7 @@ impl Daemon {
                 break;
             }
 
-            let timeout_ms: libc::c_int = if self.transition.is_some() { 30 } else { -1 };
+            let timeout_ms: libc::c_int = self.poll_timeout_ms(Instant::now());
             let mut fds = [
                 libc::pollfd {
                     fd: self.conn.as_fd().as_raw_fd(),
@@ -654,4 +678,5 @@ fn display_ptr(conn: &Connection) -> *mut c_void {
 
 mod outputs;
 mod paint;
+mod anim;
 mod dispatch;

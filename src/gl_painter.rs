@@ -117,7 +117,12 @@ pub struct GlPainter {
     attrib_loc: u32,
     windows: HashMap<usize, Window>,
     programs: HashMap<u64, Program>,
-    textures: HashMap<PathBuf, Rc<GpuTexture>>,
+    /// Textures by (path, frame sequence): sequence 0 is the decoded still,
+    /// animated sources use their live frame sequence so a new frame uploads
+    /// as a new entry (reusing the previous entry's GL name, see texture_for).
+    textures: HashMap<(PathBuf, u64), Rc<GpuTexture>>,
+    /// Current decoded frame per animated path, pushed by the daemon.
+    live: HashMap<PathBuf, (u64, std::rc::Rc<crate::imageutil::Image>)>,
     shaders: ShaderLibrary,
     current: Option<usize>,
     vertex_shader: glow::Shader,
@@ -241,6 +246,7 @@ impl GlPainter {
             windows: HashMap::new(),
             programs: HashMap::new(),
             textures: HashMap::new(),
+            live: HashMap::new(),
             shaders,
             current: None,
             vertex_shader,
@@ -419,17 +425,86 @@ impl GlPainter {
         Ok(&self.programs[&key])
     }
 
+    /// Push a decoded animation frame for `path`. The next `texture_for`
+    /// uploads it (reusing the previous frame's GL texture name when the
+    /// size is unchanged — the common case — so per-frame cost is the pixel
+    /// upload, not allocation churn).
+    pub fn set_live_frame(
+        &mut self,
+        path: &Path,
+        seq: u64,
+        image: std::rc::Rc<crate::imageutil::Image>,
+    ) {
+        self.live.insert(path.to_path_buf(), (seq, image));
+    }
+
     fn texture_for(&mut self, path: &Path) -> Result<Rc<GpuTexture>, String> {
-        if let Some(tex) = self.textures.get(path) {
+        let (seq, live_img) = match self.live.get(path) {
+            Some((seq, img)) => (*seq, Some(img.clone())),
+            None => (0, None),
+        };
+        let key = (path.to_path_buf(), seq);
+        if let Some(tex) = self.textures.get(&key) {
+            return Ok(tex.clone());
+        }
+        if let Some(img) = live_img {
+            // GL textures start at the bottom-left, decoded images at the
+            // top-left: flip rows into texture order.
+            let flipped = imageutil::flipped(&img);
+            // Reuse the previous frame's texture object when one exists at
+            // the same size: one tex_image_2d re-upload replaces the pixels.
+            let old_key = self
+                .textures
+                .keys()
+                .find(|(p, s)| p == path && *s != seq)
+                .cloned();
+            if let Some(old_key) = old_key {
+                let old = self.textures[&old_key].clone();
+                if old.width == flipped.width && old.height == flipped.height {
+                    // SAFETY: texture creation on our own context (the single
+                    // context is current from init_gl onwards).
+                    unsafe {
+                        self.gl.bind_texture(glow::TEXTURE_2D, Some(old.id));
+                        self.gl.tex_image_2d(
+                            glow::TEXTURE_2D,
+                            0,
+                            glow::RGBA as i32,
+                            flipped.width as i32,
+                            flipped.height as i32,
+                            0,
+                            glow::RGBA,
+                            glow::UNSIGNED_BYTE,
+                            glow::PixelUnpackData::Slice(Some(&flipped.rgba)),
+                        );
+                    }
+                    self.textures.remove(&old_key);
+                    self.textures.insert(key, old.clone());
+                    return Ok(old);
+                }
+                // Size changed: drop the stale entry. Its GL name is deleted
+                // by trim_textures/destroy when unreferenced; if it is still
+                // referenced here the name leaks until then (rare path).
+                self.textures.remove(&old_key);
+            }
+            let tex = Rc::new(self.upload_texture(&flipped)?);
+            self.textures.insert(key, tex.clone());
+            return Ok(tex);
+        }
+        if let Some(tex) = self.textures.get(&key) {
             return Ok(tex.clone());
         }
         // GL textures start at the bottom-left, decoded images at the top-left, so the
         // rows are converted straight into that order: v=0 is the bottom of the picture
         // and the result is upright.
         let img = imageutil::load_bottom_up(path)?;
+        let tex = Rc::new(self.upload_texture(&img)?);
+        self.textures.insert(key, tex.clone());
+        Ok(tex)
+    }
 
+    fn upload_texture(&self, img: &crate::imageutil::Image) -> Result<GpuTexture, String> {
         // SAFETY: texture creation on our own context.
-        let tex = unsafe {
+        unsafe {
             let id = self.gl.create_texture().map_err(|e| e.to_string())?;
             self.gl.bind_texture(glow::TEXTURE_2D, Some(id));
             self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
@@ -447,11 +522,8 @@ impl GlPainter {
                 glow::UNSIGNED_BYTE,
                 glow::PixelUnpackData::Slice(Some(&img.rgba)),
             );
-            GpuTexture { id, width: img.width, height: img.height }
-        };
-        let tex = Rc::new(tex);
-        self.textures.insert(path.to_path_buf(), tex.clone());
-        Ok(tex)
+            Ok(GpuTexture { id, width: img.width, height: img.height })
+        }
     }
 
     /// Draw and present one output. When `dump` is set, the drawn frame is read back
@@ -732,15 +804,18 @@ impl GlPainter {
         if self.textures.len() <= MAX {
             return;
         }
-        let keep: Vec<PathBuf> = [scene.to, scene.from.unwrap_or(scene.to)]
+        let keep: Vec<(PathBuf, u64)> = [scene.to, scene.from.unwrap_or(scene.to)]
             .iter()
-            .map(|p| p.to_path_buf())
+            .map(|p| {
+                let seq = self.live.get(*p).map(|(s, _)| *s).unwrap_or(0);
+                (p.to_path_buf(), seq)
+            })
             .collect();
-        let mut removable: Vec<(PathBuf, u32)> = self
+        let mut removable: Vec<((PathBuf, u64), u32)> = self
             .textures
             .iter()
-            .filter(|(p, t)| !keep.contains(p) && Rc::strong_count(t) == 1)
-            .map(|(p, t)| (p.clone(), t.width * t.height))
+            .filter(|(k, t)| !keep.contains(k) && Rc::strong_count(t) == 1)
+            .map(|(k, t)| (k.clone(), t.width * t.height))
             .collect();
         // Evict the smallest first: the big one is likely the current wallpaper.
         removable.sort_by_key(|(_, px)| *px);

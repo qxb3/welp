@@ -31,6 +31,18 @@ pub fn load(path: &Path) -> Result<Image, String> {
     decode(path, false)
 }
 
+/// The same image with rows stored bottom-up (GL texture order), for frames
+/// that arrive already decoded (animated wallpapers) rather than from disk.
+pub fn flipped(img: &Image) -> Image {
+    let stride = img.width as usize * 4;
+    let mut rgba = vec![0u8; img.rgba.len()];
+    for y in 0..img.height as usize {
+        let src = (img.height as usize - 1 - y) * stride;
+        rgba[y * stride..(y + 1) * stride].copy_from_slice(&img.rgba[src..src + stride]);
+    }
+    Image { width: img.width, height: img.height, rgba }
+}
+
 /// Decode an image into RGBA8 with the rows stored bottom-up, which is what a GL
 /// texture expects. Converted straight into that order, so no second full-size pass
 /// is needed to flip a large wallpaper.

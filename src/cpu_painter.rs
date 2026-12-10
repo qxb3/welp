@@ -23,13 +23,19 @@ use crate::transition::{self, Builtin, Order};
 use crate::gl_painter::Scene;
 
 const MAX_SCALED: usize = 6;
+
+/// Cache key for pre-scaled wallpapers: (path, frame sequence, w, h).
+/// Sequence 0 is a still; animated frames carry their live sequence.
+type ScaledKey = (PathBuf, u64, u32, u32);
 const MAX_ORIGINALS: usize = 3;
 
 pub struct CpuPainter {
     shm: WlShm,
     surfaces: HashMap<usize, CpuSurface>,
     originals: HashMap<PathBuf, Rc<Image>>,
-    scaled: HashMap<(PathBuf, u32, u32), (Rc<Image>, u64)>,
+    scaled: HashMap<ScaledKey, (Rc<Image>, u64)>,
+    /// Current decoded frame per animated path, pushed by the daemon.
+    live: HashMap<PathBuf, (u64, Rc<Image>)>,
     clock: u64,
     threads: usize,
     order: Order,
@@ -97,6 +103,7 @@ impl CpuPainter {
             surfaces: HashMap::new(),
             originals: HashMap::new(),
             scaled: HashMap::new(),
+            live: HashMap::new(),
             clock: 0,
             threads,
             order,
@@ -239,56 +246,83 @@ impl CpuPainter {
         self.scaled_for(path, w, h).map(|_| ())
     }
 
+    /// Push a decoded animation frame for `path`.
+    pub fn set_live_frame(&mut self, path: &Path, seq: u64, image: Rc<Image>) {
+        self.live.insert(path.to_path_buf(), (seq, image));
+    }
+
     fn scaled_for(&mut self, path: &Path, bw: u32, bh: u32) -> Result<Rc<Image>, String> {
         let (bw, bh) = (bw.max(1), bh.max(1));
-        let key = (path.to_path_buf(), bw, bh);
+        let (seq, live_img) = match self.live.get(path) {
+            Some((seq, img)) => (*seq, Some(img.clone())),
+            None => (0, None),
+        };
+        let key = (path.to_path_buf(), seq, bw, bh);
         self.clock += 1;
         if let Some((img, used)) = self.scaled.get_mut(&key) {
             *used = self.clock;
             return Ok(img.clone());
         }
-        if !self.originals.contains_key(path) {
-            let img = Rc::new(imageutil::load(path)?);
-            self.originals.insert(path.to_path_buf(), img);
-            if self.originals.len() > MAX_ORIGINALS {
-                let keep: Vec<PathBuf> = self.originals
-                    .iter()
-                    .filter(|(_, i)| Rc::strong_count(i) > 1)
-                    .map(|(p, _)| p.clone())
-                    .collect();
-                let victim = self
-                    .originals
-                    .iter()
-                    .map(|(p, i)| (p.clone(), Rc::strong_count(i), i.width * i.height))
-                    .filter(|(p, count, _)| *count == 1 && !keep.contains(p))
-                    .min_by_key(|(_, _, px)| *px)
-                    .map(|(p, _, _)| p);
-                if let Some(v) = victim {
-                    self.originals.remove(&v);
-                }
+        let scaled: Rc<Image> = match live_img {
+            // Animated frame at exactly the canvas size: no resize at all,
+            // the blend reads it directly (the per-frame hot path).
+            Some(img) if img.width == bw && img.height == bh => img,
+            Some(img) => Rc::new(imageutil::resize_cover(&img, bw, bh)),
+            None => {
+                let original = self.original_for(path)?;
+                Rc::new(imageutil::resize_cover(&original, bw, bh))
+            }
+        };
+        self.scaled.insert(key, (scaled.clone(), self.clock));
+        self.evict_scaled();
+        Ok(scaled)
+    }
+
+    fn original_for(&mut self, path: &Path) -> Result<Rc<Image>, String> {
+        if let Some(img) = self.originals.get(path) {
+            return Ok(img.clone());
+        }
+        let img = Rc::new(imageutil::load(path)?);
+        self.originals.insert(path.to_path_buf(), img.clone());
+        if self.originals.len() > MAX_ORIGINALS {
+            let keep: Vec<PathBuf> = self
+                .originals
+                .iter()
+                .filter(|(_, i)| Rc::strong_count(i) > 1)
+                .map(|(p, _)| p.clone())
+                .collect();
+            let victim = self
+                .originals
+                .iter()
+                .map(|(p, i)| (p.clone(), Rc::strong_count(i), i.width * i.height))
+                .filter(|(p, count, _)| *count == 1 && !keep.contains(p))
+                .min_by_key(|(_, _, px)| *px)
+                .map(|(p, _, _)| p);
+            if let Some(v) = victim {
+                self.originals.remove(&v);
             }
         }
-        let original = self.originals[path].clone();
-        let scaled = Rc::new(imageutil::resize_cover(&original, bw, bh));
-        self.scaled.insert(key, (scaled.clone(), self.clock));
+        Ok(img)
+    }
 
+    fn evict_scaled(&mut self) {
         if self.scaled.len() > MAX_SCALED {
-            let mut victims: Vec<(PathBuf, u32, u32, u64, u32)> = self
+            let mut victims: Vec<(ScaledKey, u64, u32)> = self
                 .scaled
                 .iter()
                 .filter(|(_, (img, _))| Rc::strong_count(img) == 1)
-                .map(|(k, (img, used))| (k.0.clone(), k.1, k.2, *used, img.width * img.height))
+                .map(|(k, (img, used))| (k.clone(), *used, img.width * img.height))
                 .collect();
-            victims.sort_by_key(|(_, _, _, used, _)| *used);
-            for (path, w, h, _, _) in victims {
+            victims.sort_by_key(|(_, used, _)| *used);
+            for (key, _, _) in victims {
                 if self.scaled.len() <= MAX_SCALED {
                     break;
                 }
-                self.scaled.remove(&(path, w, h));
+                self.scaled.remove(&key);
             }
         }
-        Ok(scaled)
     }
+
 }
 
 /// Convert a packed output buffer to RGBA and save it as a PNG.
