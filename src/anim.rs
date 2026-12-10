@@ -820,7 +820,7 @@ fn decode_loop(
 //
 // A .wvid file is a video/gif pre-rendered once (offline, with ffmpeg) into
 // display-size NV12 tiles: only tiles that meaningfully changed are stored
-// (LZ4), the rest are reconstructed from the previous frame at playback.
+// (zstd), the rest are reconstructed from the previous frame at playback.
 // Runtime cost is then decompress-dirty-tiles + upload — no ffmpeg process,
 // no scale/convert pipeline per frame. Static stretches cost literally
 // nothing: frames with zero dirty tiles are skipped without a paint.
@@ -1203,7 +1203,7 @@ fn wvid_loop(
 }
 
 /// Pre-render a video/gif into a `.wvid` file: display-size NV12 tiles,
-/// only changed tiles stored (LZ4). Playback then needs no ffmpeg process
+/// only changed tiles stored (zstd). Playback then needs no ffmpeg process
 /// and no per-frame decode — see `WvidSource`.
 pub fn render(input: &Path, output: &Path, scale: f32) -> Result<String, String> {
     use std::io::{Seek, SeekFrom, Write};

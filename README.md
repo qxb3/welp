@@ -286,6 +286,7 @@ the conventions the built-ins follow, and worked examples are in
 
 - [Writing transitions](docs/shaders.md) — the shader contract and examples
 - [Measurements](docs/performance.md) — per-frame cost, pacing, `set` latency, method
+- [.wvid format](docs/wvid.md) — byte layout of the pre-rendered loop container
 
 ## Debugging
 
