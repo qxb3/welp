@@ -469,6 +469,52 @@ else
 fi
 stop_daemon
 
+# === config.yaml refresh tokens: per-output @refresh_rate exempt from global cap ===
+note "scenario: config.yaml @refresh_rate tokens"
+cat >"$WORK/xdg-config/welp/config.yaml" <<'EOF'
+fps: 2
+transition_fps: 2
+outputs:
+  HEADLESS-1:
+    fps: "@refresh_rate"
+    transition_fps: hz
+  HEADLESS-2:
+    fps: 3
+    transition_fps: 3
+EOF
+start_daemon cpu "$WORK/token-frames.log" || exit 1
+sleep 0.5
+st="$(status)"
+if python3 - "$st" <<'PYEOF'
+import re, sys
+st = sys.argv[1]
+outs = re.search(r"outputs=(.*?) transition=", st).group(1).split(", ")
+names = [o.split(" ")[0] for o in outs]
+anim = re.search(r"anim_fps=([^ ]+)", st).group(1).split(",")
+trans = re.search(r"transition_fps=([^ ]+)", st).group(1).split(",")
+m = dict(zip(names, anim)); t = dict(zip(names, trans))
+# Headless outputs report refresh 0, so @refresh_rate resolves to the 60 fallback.
+sys.exit(0 if m.get("HEADLESS-1") == "60" and m.get("HEADLESS-2") == "3"
+         and t.get("HEADLESS-1") == "60" and t.get("HEADLESS-2") == "3" else 1)
+PYEOF
+then ok "status resolves @refresh_rate tokens per output (H1=60 fallback, H2=3)"
+else bad "status token resolution wrong: $st"; fi
+"$WELP_BIN" set "$WORK/anim.mp4" --transition fade --duration 1 >/dev/null
+sleep 0.5
+k1_0=$(count_label "$WORK/token-frames.log" HEADLESS-1)
+k2_0=$(count_label "$WORK/token-frames.log" HEADLESS-2)
+sleep 2
+k1_1=$(count_label "$WORK/token-frames.log" HEADLESS-1)
+k2_1=$(count_label "$WORK/token-frames.log" HEADLESS-2)
+kd1=$((k1_1-k1_0)); kd2=$((k2_1-k2_0))
+echo "token anim paints/2s: HEADLESS-1(@refresh)=$kd1 HEADLESS-2(cap3)=$kd2"
+if [ "$kd1" -ge 14 ] && [ "$kd2" -le 9 ]; then
+  ok "refresh-token output runs at source rate despite global cap 2"
+else
+  bad "refresh-token exemption failed (H1=$kd1 H2=$kd2)"
+fi
+stop_daemon
+
 note "scenario: mp4 with no ffmpeg on PATH"
 start_daemon cpu "$WORK/noffmpeg-frames.log" "PATH=$WORK/empty-bin" || exit 1
 out="$("$WELP_BIN" set "$WORK/anim.mp4" 2>&1)"

@@ -22,6 +22,13 @@
 //!
 //! Resolution order for either cap: per-output value → global value →
 //! the monitor's refresh rate (from `wl_output.mode`, 60 when unknown).
+//! Per-output values may also be the string token `hz`, `@hz`, or
+//! `@refresh_rate` (also `refresh`, `refresh-rate`, …), meaning "this
+//! monitor's refresh rate" explicitly — useful to exempt one display
+//! from a global cap without hardcoding its rate. `@144` / `144hz`
+//! spellings of plain numbers work too. Tokens are only meaningful
+//! per-output (a global cap has no single refresh rate) and are
+//! dropped with a warning if used there.
 //! Lowering the animation cap below the source rate drops frames (the
 //! decoder thread backpressures); lowering the transition cap makes
 //! masks step at that rate instead of every vsync. The daemon reloads
@@ -32,12 +39,72 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
+/// One fps setting: a number, the `Refresh` token, or an invalid value
+/// (dropped at load with a warning).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FpsSetting {
+    Value(f64),
+    /// Use the output's own refresh rate (per-output only).
+    Refresh,
+    Invalid,
+}
+
+/// Parse a string fps token: `hz`/`@hz`/`@refresh_rate`/`refresh`/
+/// `refresh-rate` mean Refresh; `@144`/`144hz`/`144` are numbers.
+fn parse_fps_token(text: &str) -> FpsSetting {
+    let t = text.trim().to_ascii_lowercase();
+    let t = t.strip_prefix('@').unwrap_or(&t);
+    match t {
+        "hz" | "refresh" | "refresh_rate" | "refresh-rate" | "refreshhz" | "rate" => {
+            FpsSetting::Refresh
+        }
+        _ => {
+            let num = t.strip_suffix("hz").unwrap_or(t).trim();
+            match num.parse::<f64>() {
+                Ok(v) => FpsSetting::Value(v),
+                Err(_) => FpsSetting::Invalid,
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for FpsSetting {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct FpsVisitor;
+        impl<'de> serde::de::Visitor<'de> for FpsVisitor {
+            type Value = FpsSetting;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                write!(f, "a number of fps, or @refresh_rate")
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<FpsSetting, E> {
+                Ok(FpsSetting::Value(v))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<FpsSetting, E> {
+                Ok(FpsSetting::Value(v as f64))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<FpsSetting, E> {
+                Ok(FpsSetting::Value(v as f64))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<FpsSetting, E> {
+                Ok(parse_fps_token(v))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<FpsSetting, E> {
+                Ok(parse_fps_token(&v))
+            }
+        }
+        deserializer.deserialize_any(FpsVisitor)
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct Config {
     /// Global animation (GIF/MP4/.wvid) fps cap, when set.
-    pub fps: Option<f64>,
+    pub fps: Option<FpsSetting>,
     /// Global transition repaint fps cap, when set.
-    pub transition_fps: Option<f64>,
+    pub transition_fps: Option<FpsSetting>,
     /// Per-output overrides, keyed by output name (e.g. `DP-1`).
     #[serde(default)]
     pub outputs: HashMap<String, OutputConfig>,
@@ -45,8 +112,8 @@ pub struct Config {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct OutputConfig {
-    pub fps: Option<f64>,
-    pub transition_fps: Option<f64>,
+    pub fps: Option<FpsSetting>,
+    pub transition_fps: Option<FpsSetting>,
 }
 
 impl Config {
@@ -95,19 +162,32 @@ impl Config {
     /// each, so the fallback chain decides instead of the daemon pacing
     /// itself into a spin or a standstill.
     fn sanitize(&mut self) {
-        fn clean(what: &str, v: &mut Option<f64>) {
-            if let Some(f) = *v {
-                if !(f.is_finite() && f > 0.0 && f <= 1000.0) {
-                    eprintln!("welp: ignoring invalid fps {f} for {what} in config");
-                    *v = None;
+        fn clean(what: &str, v: &mut Option<FpsSetting>, per_output: bool) {
+            let drop_it = match v {
+                None => false,
+                Some(FpsSetting::Invalid) => true,
+                Some(FpsSetting::Refresh) => {
+                    if per_output {
+                        false
+                    } else {
+                        eprintln!(
+                            "welp: @refresh_rate only valid per-output; ignoring {what} in config"
+                        );
+                        true
+                    }
                 }
+                Some(FpsSetting::Value(f)) => !(*f).is_finite() || *f <= 0.0 || *f > 1000.0,
+            };
+            if drop_it {
+                eprintln!("welp: ignoring invalid fps setting for {what} in config");
+                *v = None;
             }
         }
-        clean("fps", &mut self.fps);
-        clean("transition_fps", &mut self.transition_fps);
+        clean("fps", &mut self.fps, false);
+        clean("transition_fps", &mut self.transition_fps, false);
         for (name, oc) in &mut self.outputs {
-            clean(&format!("outputs.{name}.fps"), &mut oc.fps);
-            clean(&format!("outputs.{name}.transition_fps"), &mut oc.transition_fps);
+            clean(&format!("outputs.{name}.fps"), &mut oc.fps, true);
+            clean(&format!("outputs.{name}.transition_fps"), &mut oc.transition_fps, true);
         }
     }
 
@@ -133,17 +213,21 @@ impl Config {
     }
 }
 
-fn resolve(per_output: Option<f64>, global: Option<f64>, refresh_hz: u32) -> f64 {
-    if let Some(f) = per_output {
-        return f;
+fn resolve(
+    per_output: Option<FpsSetting>,
+    global: Option<FpsSetting>,
+    refresh_hz: u32,
+) -> f64 {
+    let refresh = if refresh_hz > 0 { refresh_hz as f64 } else { 60.0 };
+    match per_output {
+        Some(FpsSetting::Value(v)) => return v,
+        Some(FpsSetting::Refresh) => return refresh,
+        _ => {}
     }
-    if let Some(f) = global {
-        return f;
+    if let Some(FpsSetting::Value(v)) = global {
+        return v;
     }
-    if refresh_hz > 0 {
-        return refresh_hz as f64;
-    }
-    60.0
+    refresh
 }
 
 #[cfg(test)]
@@ -164,9 +248,9 @@ mod tests {
     #[test]
     fn global_values_parse_int_and_float() {
         let c = Config::parse("fps: 30\ntransition_fps: 29.97\n").unwrap();
-        assert_eq!(c.fps, Some(30.0));
-        assert_eq!(c.transition_fps, Some(29.97));
-        assert_eq!(Config::parse("# comment only\nfps: 24 # trailing\n").unwrap().fps, Some(24.0));
+        assert_eq!(c.fps, Some(FpsSetting::Value(30.0)));
+        assert_eq!(c.transition_fps, Some(FpsSetting::Value(29.97)));
+        assert_eq!(Config::parse("# comment only\nfps: 24 # trailing\n").unwrap().fps, Some(FpsSetting::Value(24.0)));
     }
 
     #[test]
@@ -221,4 +305,48 @@ mod tests {
         assert_eq!(c.effective_fps("DP-1", 60), 90.0);
         assert_eq!(c.effective_transition_fps("DP-1", 60), 45.0);
     }
+    #[test]
+    fn refresh_tokens_resolve_per_output() {
+        for tok in ["hz", "@hz", "@refresh_rate", "refresh", "refresh-rate", "@REFRESH_RATE"] {
+            let c = Config::parse(&format!(
+                "fps: 30\noutputs:\n  DP-1:\n    fps: '{tok}'\n    transition_fps: '{tok}'\n"
+            ))
+            .unwrap();
+            assert_eq!(c.effective_fps("DP-1", 144), 144.0, "token {tok}");
+            assert_eq!(c.effective_transition_fps("DP-1", 144), 144.0, "token {tok}");
+            assert_eq!(c.effective_fps("DP-2", 144), 30.0, "global still caps others: {tok}");
+        }
+        // Unquoted @-prefixed scalars: libyaml accepts plain scalars
+        // starting with @ in most positions; if it does, they must work too.
+        if let Ok(c) = Config::parse("outputs:\n  DP-1:\n    fps: @hz\n") {
+            assert_eq!(c.effective_fps("DP-1", 144), 144.0);
+        }
+        // Unknown refresh (0) resolves the token to the 60 fallback.
+        let c = Config::parse("outputs:\n  DP-1:\n    fps: '@refresh_rate'\n").unwrap();
+        assert_eq!(c.effective_fps("DP-1", 0), 60.0);
+    }
+
+    #[test]
+    fn numeric_string_spellings_parse() {
+        for (tok, val) in [("@144", 144.0), ("144hz", 144.0), ("144Hz", 144.0), ("60", 60.0)] {
+            let c = Config::parse(&format!("fps: '{tok}'\n")).unwrap();
+            assert_eq!(c.fps, Some(FpsSetting::Value(val)), "token {tok}");
+        }
+    }
+
+    #[test]
+    fn refresh_token_at_global_is_dropped() {
+        let c = Config::parse("fps: '@refresh_rate'\ntransition_fps: hz\n").unwrap();
+        assert_eq!(c.fps, None);
+        assert_eq!(c.transition_fps, None);
+        assert_eq!(c.effective_fps("DP-1", 120), 120.0);
+    }
+
+    #[test]
+    fn invalid_token_dropped_not_fatal() {
+        let c = Config::parse("fps: banana\noutputs:\n  DP-1:\n    fps: 45\n").unwrap();
+        assert_eq!(c.fps, None);
+        assert_eq!(c.effective_fps("DP-1", 60), 45.0);
+    }
+
 }

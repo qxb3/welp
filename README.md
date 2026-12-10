@@ -246,6 +246,13 @@ the frame that is current at that instant, and per-output sets animate only that
   backpressures, so capped playback also saves the decode CPU). Lowering
   `transition_fps` steps the mask at that rate instead of every vsync.
 
+  Per-output values may also be the token `hz`, `@hz`, or `@refresh_rate`
+  (quote the `@` forms in YAML): "this monitor's refresh rate" — explicitly
+  exempting that display from a global cap without hardcoding its rate.
+  Tokens are only meaningful per-output; at the top level they're dropped
+  with a warning. Plain numbers as strings (`"144"`, `"@144"`, `"144hz"`)
+  work too.
+
 - Per frame, backends re-upload pixels into the *existing* texture (no allocation
   churn) and the daemon wakes only on frame boundaries. Video decodes on a helper
   thread (VAAPI hardware decode where available, software fallback) scaled to your

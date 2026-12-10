@@ -194,6 +194,9 @@ outputs:
     transition_fps: 120
 .RE
 Unset caps fall back to global values, then to each monitor's refresh rate.
+Per-output values may also be the token
+.BR hz ", " @hz " or " @refresh_rate
+(quoting the @ forms), meaning that monitor's refresh rate.
 The file is reloaded on every set/status.
 .TP
 .B WELP_CONFIG
