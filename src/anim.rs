@@ -666,6 +666,7 @@ fn is_amd_node(node: &Path) -> bool {
 /// Launch one ffmpeg decode pass for an attempt: VAAPI hardware decode
 /// where offered (then CPU scale+download), software decode otherwise.
 /// Output is rawvideo on stdout: NV12 when `yuv`, RGBA when not.
+#[allow(clippy::too_many_arguments)]
 fn spawn_ffmpeg(
     attempt: &DecodeAttempt,
     path: &Path,
@@ -674,6 +675,7 @@ fn spawn_ffmpeg(
     src_width: u32,
     src_height: u32,
     yuv: bool,
+    loop_input: bool,
 ) -> Option<std::process::Child> {
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-v", "error"]);
@@ -685,6 +687,11 @@ fn spawn_ffmpeg(
             }
         }
         DecodeAttempt::Software => {}
+    }
+    if loop_input {
+        // Loop inside ffmpeg: respawning the process at each EOF cost a
+        // visible freeze (~200ms+) at every loop point.
+        cmd.args(["-stream_loop", "-1"]);
     }
     cmd.args(["-i"]).arg(path).args(["-map", "0:v:0", "-an"]);
     if (width, height) != (src_width, src_height) {
@@ -740,7 +747,7 @@ fn decode_loop(
     let mut attempt_idx = 0usize;
     while !stop.load(Ordering::Relaxed) {
         let attempt = &attempts[attempt_idx];
-        let spawned = spawn_ffmpeg(attempt, &path, width, height, src_width, src_height, yuv);
+        let spawned = spawn_ffmpeg(attempt, &path, width, height, src_width, src_height, yuv, true);
         let mut produced: u64 = 0;
         if let Some(mut child) = spawned {
             let mut reader = BufReader::new(child.stdout.take().expect("stdout was piped"));
@@ -1156,31 +1163,33 @@ fn wvid_loop(
     use std::sync::atomic::Ordering;
     let frame_dur = player.frame_dur();
     let mut seq: u64 = 0;
+    // Small local prefetch queue: reconstructing ahead while queued frames
+    // drain hides the loop-wrap cost (frame 0 is a full-frame rebuild) and
+    // decompression bursts behind one channel slot.
+    let mut queue: std::collections::VecDeque<(u64, LiveFrame)> = std::collections::VecDeque::new();
     while !stop.load(Ordering::Relaxed) {
+        if let Some(front) = queue.front().cloned() {
+            match tx.try_send(front) {
+                Ok(()) => {
+                    queue.pop_front();
+                }
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
+            }
+        }
+        if queue.len() >= 6 {
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
+        }
         let (frame, changed) = match player.reconstruct(seq) {
             Ok(x) => x,
             Err(_) => return,
         };
         if changed {
-            let mut pending = (seq, frame);
-            let mut sent = false;
-            while !stop.load(Ordering::Relaxed) {
-                match tx.try_send(pending) {
-                    Ok(()) => {
-                        sent = true;
-                        break;
-                    }
-                    Err(std::sync::mpsc::TrySendError::Full(item)) => {
-                        pending = item;
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
-                }
-            }
-            if !sent {
-                break;
-            }
-        } else {
+            queue.push_back((seq, frame));
+        } else if queue.is_empty() {
+            // Static stretch: pace by content clock instead of spinning
+            // through the file.
             std::thread::sleep(frame_dur.min(Duration::from_millis(100)));
         }
         seq += 1;
@@ -1229,7 +1238,7 @@ pub fn render(input: &Path, output: &Path, scale: f32) -> Result<String, String>
     let mut rendered = false;
     for attempt in &attempts {
         let Some(mut child) =
-            spawn_ffmpeg(attempt, input, width, height, src_width, src_height, true)
+            spawn_ffmpeg(attempt, input, width, height, src_width, src_height, true, false)
         else {
             continue;
         };

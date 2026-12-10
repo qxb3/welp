@@ -87,6 +87,12 @@ ffmpeg -y -v error \
   -f lavfi -i "color=c=blue:s=640x180:d=3:r=10,format=rgb8" \
   -f lavfi -i "color=c=red:s=640x180:d=3:r=10,format=rgb8" \
   -filter_complex "[0:v][1:v]vstack=inputs=2[a];[2:v][3:v]vstack=inputs=2[b];[a][b]concat=n=2:v=1:a=0,format=rgb8" "$WORK/asym.gif"
+# Moving-pattern MP4 (every frame differs): for loop-gap checks, where
+# solid-colour fixtures legitimately skip duplicate paints.
+ffmpeg -y -v error -f lavfi -i "testsrc2=size=320x180:rate=10:d=2" \
+  -c:v libx264 -pix_fmt yuv420p "$WORK/moving.mp4" 2>/dev/null \
+  || ffmpeg -y -v error -f lavfi -i "testsrc2=size=320x180:rate=10:d=2" \
+  -c:v mpeg4 -pix_fmt yuv420p "$WORK/moving.mp4"
 # MP4: blue 0.6s + lime 0.6s (1.2s loop), x264 with mpeg4 fallback.
 ffmpeg -y -v error \
   -f lavfi -i "color=c=blue:s=320x180:d=0.6:r=10" \
@@ -156,6 +162,15 @@ sample_colours() { # sample_colours <n> <interval_s> [x] [y] → unique classifi
   echo "$out" | tr ' ' '\n' | sort -u | tr '\n' ' '
 }
 framelines() { wc -l < "$1" 2>/dev/null || echo 0; }
+max_gap_after() { # max_gap_after <logfile> <skip_lines> → max inter-paint gap ms (skips first 3 paints)
+  python3 - "$1" "$2" <<'PYEOF'
+import sys
+lines = [l.split() for l in open(sys.argv[1]) if len(l.split()) >= 2]
+ts = [int(r[1]) for r in lines[int(sys.argv[2]) + 3:]]
+gaps = [(b - a) / 1e6 for a, b in zip(ts, ts[1:])]
+print(int(max(gaps)) if gaps else 0)
+PYEOF
+}
 paint_us_median() { # paint_us_median <frame_log> → median µs in col 4, or "?"
   awk 'NF>=4 {print $4}' "$1" 2>/dev/null | sort -n | awk 'NF{a[NR]=$1}END{if(NR)print a[int(NR/2)]; else print "?"}'
 }
@@ -208,6 +223,7 @@ n1=$(framelines "$WORK/cpu-frames.log")
 [ $((n1-n0)) -ge 4 ] && ok "gif paints advancing frames ($((n1-n0)) over sampling window)" || bad "gif frame count delta $((n1-n0))"
 note "cpu gif paint_us median: $(paint_us_median "$WORK/cpu-frames.log") µs"
 
+mp4_off=$(framelines "$WORK/cpu-frames.log")
 "$WELP_BIN" set "$WORK/anim.mp4" --transition fade --duration 200 >/dev/null
 sleep 0.4
 echo "$(status)" | grep -q "animated=anim.mp4" && ok "mp4: status animated=anim.mp4" || bad "mp4: status animated=anim.mp4 ($(status))"
@@ -216,10 +232,13 @@ echo "mp4 samples: $cols"
 echo "$cols" | grep -qw blue && echo "$cols" | grep -qw lime \
   && ok "mp4 animates and loops (blue+lime over >2 loops)" || bad "mp4 colours seen: $cols"
 note "cpu mp4 paint_us median: $(paint_us_median "$WORK/cpu-frames.log") µs"
+gap=$(max_gap_after "$WORK/cpu-frames.log" "$mp4_off")
+[ "$gap" -lt 300 ] && ok "mp4 loop crossings have no freeze (max gap ${gap}ms)" || bad "mp4 loop freeze gap ${gap}ms"
 
 # Pre-rendered .wvid: render the mp4 fixture offline, then play it back
 # with no ffmpeg process at all (tile decompress + upload only).
 if "$WELP_BIN" render "$WORK/anim.mp4" -o "$WORK/anim.wvid" >/dev/null 2>&1; then
+  wvid_off=$(framelines "$WORK/cpu-frames.log")
   "$WELP_BIN" set "$WORK/anim.wvid" --transition fade --duration 200 >/dev/null
   sleep 0.4
   echo "$(status)" | grep -q "animated=anim.wvid" && ok "wvid: status animated=anim.wvid" || bad "wvid: status animated=anim.wvid ($(status))"
@@ -227,6 +246,16 @@ if "$WELP_BIN" render "$WORK/anim.mp4" -o "$WORK/anim.wvid" >/dev/null 2>&1; the
   echo "wvid samples: $cols"
   echo "$cols" | grep -qw blue && echo "$cols" | grep -qw lime \
     && ok "wvid animates (blue+lime seen)" || bad "wvid colours seen: $cols"
+  # Loop-gap check on a moving-pattern wvid (every frame changes, 2s loop):
+  if "$WELP_BIN" render "$WORK/moving.mp4" -o "$WORK/moving.wvid" >/dev/null 2>&1; then
+    mv_off=$(framelines "$WORK/cpu-frames.log")
+    "$WELP_BIN" set "$WORK/moving.wvid" --transition fade --duration 1 >/dev/null
+    sleep 3.2
+    gap=$(max_gap_after "$WORK/cpu-frames.log" "$mv_off")
+    [ "$gap" -lt 300 ] && ok "wvid loop crossings have no freeze (max gap ${gap}ms)" || bad "wvid loop freeze gap ${gap}ms"
+  else
+    bad "welp render moving.mp4 -> moving.wvid failed"
+  fi
   if pgrep -P "$DAEMON_PID" ffmpeg >/dev/null 2>&1; then
     bad "wvid playback spawned an ffmpeg child"
   else
@@ -302,6 +331,29 @@ if start_daemon gl "$WORK/gl-frames.log"; then
       ok "gl mp4 NV12 colours accurate (blue+lime within 28 LSB)"
     else
       bad "gl mp4 NV12 colours off (blue=$saw_blue lime=$saw_lime)"
+    fi
+    # Outgoing animation keeps playing under a long wipe mask: during a 3s
+    # wipe to red, the not-yet-revealed right side must keep changing
+    # (gif segments), and finish red.
+    "$WELP_BIN" set "$WORK/anim.gif" --transition fade --duration 200 >/dev/null
+    sleep 0.8
+    "$WELP_BIN" set "$WORK/red.png" --transition wipe --duration 3000 >/dev/null
+    rsamples=""
+    for _ in 1 2 3 4 5; do
+      grim "$WORK/wipe.png" >/dev/null 2>&1
+      rsamples="$rsamples $(centre "$WORK/wipe.png" 1130 360)"
+      sleep 0.55
+    done
+    last_rgb=$(echo "$rsamples" | awk '{print $NF}')
+    if python3 -c "
+import sys
+vals=[tuple(map(int,v.split(','))) for v in sys.argv[1:]]
+best=max((sum((a-c)**2 for a,c in zip(x,y))**0.5 for i,x in enumerate(vals) for y in vals[i+1:]), default=0)
+sys.exit(0 if best>40 else 1)" $rsamples \
+       && [ "$(classify "$last_rgb")" = "red" ]; then
+      ok "outgoing gif keeps playing under wipe mask (samples:$rsamples)"
+    else
+      bad "outgoing gif froze during wipe (samples:$rsamples last=$last_rgb)"
     fi
   else
     skip "gl backend unavailable in this host's headless EGL ($(status | cut -d' ' -f1))"

@@ -57,6 +57,12 @@ fn color_range() -> vk::ImageSubresourceRange {
         .layer_count(1)
 }
 
+/// One reusable staging slot: (buffer, memory, capacity, mapped ptr, fence, copy pending).
+/// (buffer, memory, capacity, mapped ptr, fence, in-flight cmd buffer).
+/// The cmd buffer is freed only after its fence completes at slot reuse —
+/// freeing it at submit time is a use-after-free the GPU reads as garbage.
+type StagingSlot = (vk::Buffer, vk::DeviceMemory, u64, *mut u8, vk::Fence, Option<vk::CommandBuffer>);
+
 struct Texture {
     image: vk::Image,
     memory: vk::DeviceMemory,
@@ -142,7 +148,9 @@ pub struct VkPainter {
     /// (buffer, memory, capacity, mapped pointer). Allocating or mapping
     /// host memory per video frame is a measurable stall; the memory is
     /// HOST_COHERENT so no flush is needed between frames.
-    staging_cache: Option<(vk::Buffer, vk::DeviceMemory, u64, *mut u8)>,
+    /// Double-buffered staging slots for frame uploads (see copy_into).
+    staging_slots: [Option<StagingSlot>; 2],
+    staging_next: usize,
     /// Set once an external-YUV upload fails on this driver; NV12 frames
     /// then take the RGBA conversion path instead.
     yuv_failed: bool,
@@ -402,7 +410,8 @@ impl VkPainter {
             textures: HashMap::new(),
             live: HashMap::new(),
             retired: Vec::new(),
-            staging_cache: None,
+            staging_slots: [None, None],
+            staging_next: 0,
             yuv_failed: false,
             windows: HashMap::new(),
             info: format!("Vulkan / {gpu_name}"),
@@ -436,10 +445,17 @@ impl VkPainter {
             for texture in textures.drain(..) {
                 self.destroy_texture(texture);
             }
-            if let Some((buffer, memory, _, _ptr)) = self.staging_cache.take() {
-                self.device.unmap_memory(memory);
-                self.device.destroy_buffer(buffer, None);
-                self.device.free_memory(memory, None);
+            for slot in self.staging_slots.iter_mut() {
+                if let Some((buffer, memory, _, _ptr, fence, pending_cmd)) = slot.take() {
+                    // destroy() already waited for device idle above.
+                    if let Some(cmd) = pending_cmd {
+                        self.device.free_command_buffers(self.cmd_pool, &[cmd]);
+                    }
+                    self.device.unmap_memory(memory);
+                    self.device.destroy_buffer(buffer, None);
+                    self.device.free_memory(memory, None);
+                    self.device.destroy_fence(fence, None);
+                }
             }
             self.device.destroy_sampler(self.sampler, None);
             self.device.destroy_descriptor_pool(self.desc_pool, None);

@@ -242,40 +242,53 @@ impl VkPainter {
         // SAFETY: module contract (see mod.rs) — every object touched
         // is owned by this painter and the device outlives it.
         unsafe {
-            // Reuse the (persistently mapped) staging buffer across frames
-            // (grow-only): a fresh vkAllocateMemory/map per video frame is
-            // a driver-level stall. HOST_COHERENT memory needs no flush.
-            let staging = match self.staging_cache {
-                Some((buffer, _, cap, ptr)) if cap >= size => {
-                    let _ = buffer;
-                    (buffer, ptr)
+            // Double-buffered staging: alternate slots per upload and wait
+            // on a slot's fence only when reusing it (two uploads ago, long
+            // done) — never synchronously in the hot path. The previous
+            // design created a fence, submitted, and waited every frame.
+            let idx = self.staging_next;
+            self.staging_next ^= 1;
+            if let Some((b, m, cap, ptr, fence, pending_cmd)) = self.staging_slots[idx].take() {
+                if let Some(old_cmd) = pending_cmd {
+                    self.device
+                        .wait_for_fences(&[fence], true, u64::MAX)
+                        .map_err(|e| format!("vkWaitForFences: {e}"))?;
+                    self.device.free_command_buffers(self.cmd_pool, &[old_cmd]);
+                    self.device
+                        .reset_fences(&[fence])
+                        .map_err(|e| format!("vkResetFences: {e}"))?;
                 }
-                Some((buffer, memory, _, _ptr)) => {
-                    self.device.unmap_memory(memory);
-                    self.device.destroy_buffer(buffer, None);
-                    self.device.free_memory(memory, None);
-                    let (b, m) =
+                if cap >= size {
+                    self.staging_slots[idx] = Some((b, m, cap, ptr, fence, None));
+                } else {
+                    self.device.unmap_memory(m);
+                    self.device.destroy_buffer(b, None);
+                    self.device.free_memory(m, None);
+                    let (nb, nm) =
                         self.create_host_buffer(size, vk::BufferUsageFlags::TRANSFER_SRC)?;
-                    let ptr = self
+                    let nptr = self
                         .device
-                        .map_memory(m, 0, size, vk::MemoryMapFlags::empty())
+                        .map_memory(nm, 0, size, vk::MemoryMapFlags::empty())
                         .map_err(|e| format!("vkMapMemory: {e}"))? as *mut u8;
-                    self.staging_cache = Some((b, m, size, ptr));
-                    (b, ptr)
+                    self.staging_slots[idx] = Some((nb, nm, size, nptr, fence, None));
                 }
-                None => {
-                    let (b, m) =
-                        self.create_host_buffer(size, vk::BufferUsageFlags::TRANSFER_SRC)?;
-                    let ptr = self
-                        .device
-                        .map_memory(m, 0, size, vk::MemoryMapFlags::empty())
-                        .map_err(|e| format!("vkMapMemory: {e}"))? as *mut u8;
-                    self.staging_cache = Some((b, m, size, ptr));
-                    (b, ptr)
-                }
+            } else {
+                let (b, m) =
+                    self.create_host_buffer(size, vk::BufferUsageFlags::TRANSFER_SRC)?;
+                let ptr = self
+                    .device
+                    .map_memory(m, 0, size, vk::MemoryMapFlags::empty())
+                    .map_err(|e| format!("vkMapMemory: {e}"))? as *mut u8;
+                let fence = self
+                    .device
+                    .create_fence(&vk::FenceCreateInfo::default(), None)
+                    .map_err(|e| format!("vkCreateFence: {e}"))?;
+                self.staging_slots[idx] = Some((b, m, size, ptr, fence, None));
             }
-            .0;
-            let ptr = self.staging_cache.map(|(_, _, _, p)| p).expect("just set");
+            let (staging, ptr, fence) = {
+                let s = self.staging_slots[idx].as_ref().expect("just set");
+                (s.0, s.3, s.4)
+            };
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, size as usize);
             let range = vk::ImageSubresourceRange::default()
                 .aspect_mask(aspect)
@@ -323,8 +336,11 @@ impl VkPainter {
                     .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                     .dst_access_mask(vk::AccessFlags::SHADER_READ)],
             );
-            self.one_shot_end(cmd)?;
-            // Staging buffer stays cached for the next frame.
+            self.one_shot_submit(cmd, fence)?;
+            // Copy is in flight on this slot: the cmd buffer stays alive
+            // in the slot and is freed only after its fence completes at
+            // the next reuse of this slot.
+            self.staging_slots[idx].as_mut().expect("just set").5 = Some(cmd);
             Ok(())
         }
     }
@@ -538,17 +554,17 @@ impl VkPainter {
         }
     }
 
-    pub(super) fn one_shot_end(&self, cmd: vk::CommandBuffer) -> Result<(), String> {
+    pub(super) fn one_shot_submit(
+        &self,
+        cmd: vk::CommandBuffer,
+        fence: vk::Fence,
+    ) -> Result<(), String> {
         // SAFETY: module contract (see mod.rs) — every object touched
         // is owned by this painter and the device outlives it.
         unsafe {
             self.device
                 .end_command_buffer(cmd)
                 .map_err(|e| format!("vkEndCommandBuffer: {e}"))?;
-            let fence = self
-                .device
-                .create_fence(&vk::FenceCreateInfo::default(), None)
-                .map_err(|e| format!("vkCreateFence: {e}"))?;
             self.device
                 .queue_submit(
                     self.queue,
@@ -556,11 +572,8 @@ impl VkPainter {
                     fence,
                 )
                 .map_err(|e| format!("vkQueueSubmit: {e}"))?;
-            self.device
-                .wait_for_fences(&[fence], true, u64::MAX)
-                .map_err(|e| format!("vkWaitForFences: {e}"))?;
-            self.device.destroy_fence(fence, None);
-            self.device.free_command_buffers(self.cmd_pool, &[cmd]);
+            // The caller owns `cmd` now: it is freed after `fence` completes
+            // (see the staging slot that parked it in copy_into).
             Ok(())
         }
     }
