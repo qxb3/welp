@@ -117,6 +117,9 @@ struct Output {
     position: (i32, i32),
     scale: i32,
     mode: (u32, u32),
+    /// Current mode refresh rate in Hz (0 until the compositor reports one);
+    /// the default animation/transition fps when config sets neither.
+    refresh_hz: u32,
     size: (u32, u32),
     configured: bool,
     surface: WlSurface,
@@ -127,6 +130,12 @@ struct Output {
     needs_paint: bool,
     /// Last 25%-progress bucket dumped, so `WELP_DUMP_FRAMES` writes one file per step.
     last_dump_bucket: i32,
+    /// Per-path next allowed animation presentation time on this output
+    /// (config.yaml fps cap); absent means due immediately.
+    anim_due: HashMap<PathBuf, Instant>,
+    /// Next allowed transition repaint time on this output
+    /// (config.yaml transition_fps cap).
+    transition_due: Instant,
 }
 
 impl Output {
@@ -187,6 +196,10 @@ pub struct Daemon {
     animations: HashMap<PathBuf, crate::anim::Animation>,
     /// Paths whose animation failed to open/decode; not retried until set again.
     anim_failed: std::collections::HashSet<PathBuf>,
+    /// User config (config.yaml): animation/transition fps caps. Reloaded
+    /// on every `set`/`status` so edits apply without a restart. (Named
+    /// `user_config` here to avoid clashing with `DaemonConfig`.)
+    user_config: crate::config::Config,
 }
 
 impl Daemon {
@@ -290,6 +303,7 @@ impl Daemon {
             frame_log: std::env::var_os("WELP_FRAME_LOG").map(PathBuf::from),
             animations: HashMap::new(),
             anim_failed: std::collections::HashSet::new(),
+            user_config: crate::config::Config::load(),
         };
 
         if daemon.output_manager.is_none() {
@@ -374,6 +388,7 @@ impl Daemon {
         origin: Option<OriginSpec>,
     ) -> Result<String, String> {
         let path = normalize_path(path)?;
+        self.user_config = crate::config::Config::load();
         let name = transition.unwrap_or_else(|| self.transition_name.clone());
         self.painter.validate_transition(&name)?;
         // Open an animated wallpaper (if any) before mutating outputs, so a
@@ -458,6 +473,7 @@ impl Daemon {
                 format!("ok {}", names.join(", "))
             }
             "status" => {
+                self.user_config = crate::config::Config::load();
                 let outputs: Vec<String> = self
                     .outputs
                     .iter()
@@ -473,7 +489,7 @@ impl Daemon {
                     })
                     .collect();
                 format!(
-                    "ok backend={} renderer={} outputs={} transition={} duration={}ms easing={} plane={} origin={} desktop={}x{} layout={} animated={}",
+                    "ok backend={} renderer={} outputs={} transition={} duration={}ms easing={} plane={} origin={} desktop={}x{} layout={} animated={} anim_fps={} transition_fps={}",
                     self.painter.backend_name(),
                     self.painter.info(),
                     outputs.join(", "),
@@ -498,6 +514,16 @@ impl Daemon {
                             .collect::<Vec<_>>()
                             .join(",")
                     },
+                    self.outputs
+                        .iter()
+                        .map(|o| fmt_fps(self.effective_fps(o)))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    self.outputs
+                        .iter()
+                        .map(|o| fmt_fps(self.effective_transition_fps(o)))
+                        .collect::<Vec<_>>()
+                        .join(","),
                 )
             }
             "set" => {
@@ -655,6 +681,15 @@ impl Drop for Daemon {
             }
             out.surface.destroy();
         }
+    }
+}
+
+/// Compact fps formatting for `status`: 60.0 -> "60", 29.97 -> "29.97".
+fn fmt_fps(f: f64) -> String {
+    if f == f.trunc() {
+        format!("{}", f as i64)
+    } else {
+        format!("{f}")
     }
 }
 

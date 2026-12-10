@@ -179,7 +179,25 @@ Where the daemon socket lives.
 .B XDG_CONFIG_HOME
 Parent of the
 .B welp/shaders
-directory.
+directory and of
+.BR welp/config.yaml ,
+the daemon config file. It sets two independent frame-rate caps, each global and
+per-monitor (by output name): \fBfps\fR for animated wallpapers (GIF/MP4/.wvid)
+and \fBtransition_fps\fR for transition repainting. Example:
+.RS
+.nf
+fps: 30
+transition_fps: 60
+outputs:
+  DP-1:
+    fps: 30
+    transition_fps: 120
+.RE
+Unset caps fall back to global values, then to each monitor's refresh rate.
+The file is reloaded on every set/status.
+.TP
+.B WELP_CONFIG
+Overrides the config file path (default: $XDG_CONFIG_HOME/welp/config.yaml).
 .TP
 .B WELP_SHADERS
 Overrides the shader directory.

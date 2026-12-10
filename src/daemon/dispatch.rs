@@ -40,10 +40,14 @@ impl Dispatch<WlOutput, OutputId> for Daemon {
         let out = &mut state.outputs[pos];
         match event {
             wl_output::Event::Geometry { x, y, .. } => out.position = (x, y),
-            wl_output::Event::Mode { flags, width, height, .. } => {
+            wl_output::Event::Mode { flags, width, height, refresh } => {
                 match flags {
                     WEnum::Value(mode) if mode.contains(wl_output::Mode::Current) => {
                         out.mode = (width as u32, height as u32);
+                        if refresh > 0 {
+                            // Mode refresh is in millihertz.
+                            out.refresh_hz = ((refresh + 500) / 1000) as u32;
+                        }
                     }
                     _ => {}
                 }

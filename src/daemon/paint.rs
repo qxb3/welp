@@ -77,10 +77,27 @@ impl Daemon {
         };
 
         let animating = self.transition.is_some();
+        // Pacing intervals for this paint's dues (config caps; see
+        // config.rs). Computed before the mutable borrow below.
+        let anim_paths: Vec<PathBuf> = [Some(to.clone()), from.clone()]
+            .into_iter()
+            .flatten()
+            .filter(|p| self.animations.contains_key(p))
+            .collect();
+        let anim_interval = Duration::from_secs_f64(1.0 / self.effective_fps(&self.outputs[idx]));
+        let trans_interval =
+            Duration::from_secs_f64(1.0 / self.effective_transition_fps(&self.outputs[idx]));
         let out = &mut self.outputs[idx];
         if animating && out.callback_since.is_none() {
             out.surface.frame(&self.qh, OutputId(out.id));
             out.callback_since = Some(now);
+        }
+        // Transition fps cap: repaint at most this often per output. The
+        // frame callback above is already re-requested, so the next vsync
+        // re-evaluates; mask progress is clock-based, so capping paints
+        // steps the mask instead of freezing it.
+        if animating && now < out.transition_due {
+            return;
         }
         if dump.is_some() {
             out.last_dump_bucket = bucket;
@@ -100,6 +117,12 @@ impl Daemon {
             Err(e) => eprintln!("welp: paint failed: {e}"),
         }
         out.needs_paint = false;
+        for p in &anim_paths {
+            out.anim_due.insert(p.clone(), now + anim_interval);
+        }
+        if animating {
+            out.transition_due = now + trans_interval;
+        }
         let label = self.outputs[idx].label();
 
         if let Some(path) = &self.frame_log {
@@ -146,7 +169,16 @@ impl Daemon {
                     p.as_ref().map(|p| changed.contains(p)).unwrap_or(false)
                 };
                 if hit(&out.displayed) || hit(&out.pending) {
-                    out.needs_paint = true;
+                    // Animation fps cap: only repaint when this output's
+                    // slot for a changed path is due.
+                    let due_ok = [&out.displayed, &out.pending]
+                        .into_iter()
+                        .flatten()
+                        .filter(|p| changed.contains(*p))
+                        .any(|p| out.anim_due.get(p).map(|t| now >= *t).unwrap_or(true));
+                    if due_ok {
+                        out.needs_paint = true;
+                    }
                 }
             }
         }
@@ -168,7 +200,7 @@ impl Daemon {
                         Some(since) => now.saturating_duration_since(since) > Duration::from_millis(50),
                         None => true,
                     };
-                    if out.needs_paint || stalled {
+                    if (out.needs_paint || stalled) && now >= out.transition_due {
                         self.paint_output(idx);
                     }
                 }

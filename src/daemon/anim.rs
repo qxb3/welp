@@ -132,6 +132,16 @@ impl Daemon {
         self.animations.values().map(|a| a.next_deadline(now)).min()
     }
 
+    /// Effective animation fps for an output (config ∘ refresh ∘ 60).
+    pub(super) fn effective_fps(&self, out: &Output) -> f64 {
+        self.user_config.effective_fps(&out.name, out.refresh_hz)
+    }
+
+    /// Effective transition repaint fps for an output (same fallback chain).
+    pub(super) fn effective_transition_fps(&self, out: &Output) -> f64 {
+        self.user_config.effective_transition_fps(&out.name, out.refresh_hz)
+    }
+
     /// Poll timeout for the event loop: the transition safety net (30 ms)
     /// and the next animation frame, whichever comes first; `-1` (sleep
     /// until woken) only when neither is running — a still wallpaper still
@@ -147,6 +157,24 @@ impl Daemon {
                 Some(b) => b.min(ms),
                 None => ms,
             });
+        }
+        // Per-output pacing dues (animation caps and transition caps) can
+        // be sooner than the next source frame: wake for them so a capped
+        // output repaints on its own cadence, not the source's.
+        for out in &self.outputs {
+            let mut consider = |due: Instant| {
+                let ms = due.saturating_duration_since(now).as_millis() as i64;
+                best = Some(match best {
+                    Some(b) => b.min(ms),
+                    None => ms,
+                });
+            };
+            for due in out.anim_due.values() {
+                consider(*due);
+            }
+            if self.transition.is_some() {
+                consider(out.transition_due);
+            }
         }
         best.map(|ms| ms.min(i32::MAX as i64) as libc::c_int).unwrap_or(-1)
     }
@@ -164,5 +192,8 @@ impl Daemon {
         };
         self.animations.retain(|p, _| referenced(p));
         self.anim_failed.retain(|p| referenced(p));
+        for out in &mut self.outputs {
+            out.anim_due.retain(|p, _| self.animations.contains_key(p));
+        }
     }
 }

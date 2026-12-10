@@ -44,6 +44,7 @@ impl Daemon {
             position: (0, 0),
             scale: 1,
             mode: (0, 0),
+            refresh_hz: 0,
             size: (0, 0),
             configured: false,
             surface,
@@ -53,6 +54,8 @@ impl Daemon {
             callback_since: None,
             needs_paint: false,
             last_dump_bucket: -1,
+            anim_due: HashMap::new(),
+            transition_due: Instant::now(),
         });
         self.log(&format!("output {id} added (registry {registry_name})"));
     }

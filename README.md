@@ -220,6 +220,25 @@ the frame that is current at that instant, and per-output sets animate only that
   ffmpeg process at all** — measured on a 4K60 clip at 1440p, total CPU drops from
   ~1.2 cores (live decode) to ~0.15–0.2 cores, and mostly-static loops drop to
   effectively idle (frames with no changed tiles are skipped without painting).
+- **Frame-rate caps** in `~/.config/welp/config.yaml` (XDG config dir; the daemon
+  reloads it on every `set`/`status`). Two independent caps — animation playback
+  and transition repainting — each global and per-monitor:
+
+  ```yaml
+  fps: 30                # GIF/MP4/.wvid presentation cap
+  transition_fps: 60     # transition repaint cap
+  outputs:
+    DP-1:
+      fps: 30
+      transition_fps: 120
+  ```
+
+  Resolution order per cap: per-output → global → the monitor's refresh rate →
+  60. Nothing set means animations and transitions run at each monitor's
+  refresh rate; caps below the source rate drop frames (and the decoder
+  backpressures, so capped playback also saves the decode CPU). Lowering
+  `transition_fps` steps the mask at that rate instead of every vsync.
+
 - Per frame, backends re-upload pixels into the *existing* texture (no allocation
   churn) and the daemon wakes only on frame boundaries. Video decodes on a helper
   thread (VAAPI hardware decode where available, software fallback) scaled to your

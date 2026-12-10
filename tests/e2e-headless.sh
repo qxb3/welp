@@ -178,7 +178,7 @@ cpu_ticks() { awk '{print $14+$15}' "/proc/$1/stat" 2>/dev/null || echo 0; }
 
 start_daemon() { # start_daemon <backend> <frame_log> [extra env assignments...]
   local backend="$1" log="$2"; shift 2
-  env "$@" WELP_FRAME_LOG="$log" "$WELP_BIN" daemon --backend "$backend" \
+  env XDG_CONFIG_HOME="$WORK/xdg-config" "$@" WELP_FRAME_LOG="$log" "$WELP_BIN" daemon --backend "$backend" \
       --wallpaper "$WORK/red.png" >"$WORK/welp-$backend.log" 2>&1 &
   DAEMON_PID=$!
   for _ in $(seq 1 100); do
@@ -401,6 +401,69 @@ else
 fi
 
 # === MP4 without ffmpeg in PATH must fail cleanly ==========================
+# === config.yaml: per-monitor animation + transition fps caps ==============
+note "scenario: config.yaml fps caps"
+mkdir -p "$WORK/xdg-config/welp"
+cat >"$WORK/xdg-config/welp/config.yaml" <<'EOF'
+fps: 10
+transition_fps: 10
+outputs:
+  HEADLESS-1:
+    fps: 2
+    transition_fps: 2
+  HEADLESS-2:
+    fps: 10
+    transition_fps: 10
+EOF
+start_daemon cpu "$WORK/cfg-frames.log" || exit 1
+sleep 0.5
+st="$(status)"
+echo "$st"
+if python3 - "$st" <<'PYEOF'
+import re, sys
+st = sys.argv[1]
+outs = re.search(r"outputs=(.*?) transition=", st).group(1).split(", ")
+names = [o.split(" ")[0] for o in outs]
+anim = re.search(r"anim_fps=([^ ]+)", st).group(1).split(",")
+trans = re.search(r"transition_fps=([^ ]+)", st).group(1).split(",")
+m = dict(zip(names, anim)); t = dict(zip(names, trans))
+sys.exit(0 if m.get("HEADLESS-1") == "2" and m.get("HEADLESS-2") == "10"
+         and t.get("HEADLESS-1") == "2" and t.get("HEADLESS-2") == "10" else 1)
+PYEOF
+then ok "status reports per-output anim/transition fps from config"
+else bad "status fps fields wrong: $st"; fi
+count_label() { awk -v L="$2" '$1==L{c++} END{print c+0}' "$1"; }
+"$WELP_BIN" set "$WORK/anim.mp4" --transition fade --duration 1 >/dev/null
+sleep 0.5
+c1_0=$(count_label "$WORK/cfg-frames.log" HEADLESS-1)
+c2_0=$(count_label "$WORK/cfg-frames.log" HEADLESS-2)
+sleep 2
+c1_1=$(count_label "$WORK/cfg-frames.log" HEADLESS-1)
+c2_1=$(count_label "$WORK/cfg-frames.log" HEADLESS-2)
+d1=$((c1_1-c1_0)); d2=$((c2_1-c2_0))
+echo "anim paints/2s: HEADLESS-1(cap2)=$d1 HEADLESS-2(cap10)=$d2"
+if [ "$d1" -le 9 ] && [ "$d2" -ge 8 ]; then
+  ok "per-output animation fps caps hold (H1<=9 in 2s, H2>=8 in 2s)"
+else
+  bad "per-output animation fps caps violated (H1=$d1 H2=$d2)"
+fi
+# Transition cap: 3s wipe, count paints per output during it.
+"$WELP_BIN" set "$WORK/red.png" --transition wipe --duration 3000 >/dev/null
+sleep 0.2
+t1_0=$(count_label "$WORK/cfg-frames.log" HEADLESS-1)
+t2_0=$(count_label "$WORK/cfg-frames.log" HEADLESS-2)
+sleep 3.2
+t1_1=$(count_label "$WORK/cfg-frames.log" HEADLESS-1)
+t2_1=$(count_label "$WORK/cfg-frames.log" HEADLESS-2)
+td1=$((t1_1-t1_0)); td2=$((t2_1-t2_0))
+echo "transition paints/3s: HEADLESS-1(cap2)=$td1 HEADLESS-2(cap10)=$td2"
+if [ "$td1" -le 12 ] && [ "$td2" -ge 15 ]; then
+  ok "per-output transition fps caps hold (H1<=12 in 3s, H2>=15 in 3s)"
+else
+  bad "per-output transition fps caps violated (H1=$td1 H2=$td2)"
+fi
+stop_daemon
+
 note "scenario: mp4 with no ffmpeg on PATH"
 start_daemon cpu "$WORK/noffmpeg-frames.log" "PATH=$WORK/empty-bin" || exit 1
 out="$("$WELP_BIN" set "$WORK/anim.mp4" 2>&1)"

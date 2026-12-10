@@ -14,6 +14,7 @@
 
 pub mod anim;
 pub mod cli;
+pub mod config;
 pub mod cpu_painter;
 pub mod daemon;
 pub mod gl_painter;
