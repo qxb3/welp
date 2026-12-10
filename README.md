@@ -27,8 +27,8 @@ spans both screens rather than restarting on the second one.
   blinds`, plus any `.frag` file you drop in the shader directory.
 - **Idle means idle.** With no transition running the daemon blocks in `poll(2)` with no
   timers: 0 CPU ticks over 3 seconds on a 3-output desktop.
-- **Small.** No async runtime, no toolkit, no config file. ~6.6k lines of Rust plus
-  shaders.
+- **Small.** No async runtime, no toolkit, no config file. ~7.4k lines of Rust
+  (tests included) plus shaders.
 
 ## Requirements
 
@@ -273,13 +273,20 @@ cargo clippy --all-targets
 ```
 
 The eight presets exist twice — GLSL in `shaders/` and scalar code in
-`src/transition.rs` — so a change to one is expected to come with the matching change to
-the other. The tests pin the CPU reference (`endpoints_are_exact_for_every_preset`,
-`stitched_outputs_match_a_single_desktop_render`), compile every built-in for both GPU
-backends, and check that the parameter block matches the shader source. Layout parsing
-is tested against the captured compositor output in `tests/fixtures/`.
+`src/transition/mod.rs` — so a change to one is expected to come with the matching change
+to the other. The tests pin the CPU reference (`endpoints_are_exact_for_every_preset`,
+`stitched_outputs_match_a_single_desktop_render`), pin every shared numeric parameter to
+the literal in its `.frag` file (`shared_parameters_match_shader_literals`), check
+mid-transition convergence (`mid_transition_converges_monotonically_for_every_preset`),
+compile every built-in to SPIR-V for the Vulkan backend, and check that the parameter
+block matches the shader source. CPU↔GPU pixel parity at intermediate progress is
+asserted headlessly (`gpu_frames_match_cpu_reference_at_intermediate_progress` renders
+every preset at p=0.25/0.5/0.75 through the production GL draw path on a surfaceless
+EGL context and compares against the CPU reference within a few LSB; it skips when no
+surfaceless Mesa context is available). Layout parsing is tested against the
+captured compositor output in `tests/fixtures/`.
 
-`cargo test --no-default-features` runs the suite without Vulkan (54 of the 57 tests).
+`cargo test --no-default-features` runs the suite without Vulkan (63 of the 66 tests).
 
 ## Versioning
 

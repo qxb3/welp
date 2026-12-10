@@ -21,6 +21,9 @@ use crate::transition::{self, ShaderLibrary};
 
 /// EGL_PLATFORM_WAYLAND_KHR (khronos-egl does not export platform enums).
 const EGL_PLATFORM_WAYLAND_KHR: egl::Enum = 0x31D8;
+/// EGL_PLATFORM_SURFACELESS_MESA (test-only offscreen rendering).
+#[cfg(test)]
+const EGL_PLATFORM_SURFACELESS_MESA: egl::Enum = 0x31DD;
 
 /// Geometry of one output, in desktop logical pixels.
 #[derive(Clone, Copy, Debug)]
@@ -52,6 +55,17 @@ pub struct Scene<'a> {
     pub plane: transition::Plane,
     /// Radial preset origin, desktop pixels.
     pub origin_px: (f32, f32),
+}
+
+/// Everything `draw` needs that is not already in [`Scene`]: the target
+/// size (window or framebuffer, in buffer pixels), the cover crops and the
+/// radial radius, all derived from the two textures by `draw_params`.
+struct DrawParams {
+    width: i32,
+    height: i32,
+    radius: f32,
+    from_rect: imageutil::UvRect,
+    to_rect: imageutil::UvRect,
 }
 
 struct GpuTexture {
@@ -162,57 +176,128 @@ impl GlPainter {
                 )
                 .map_err(|e| format!("eglCreateContext failed: {e:?}"))?;
 
-            // Do not block the daemon loop on any one monitor's vsync.
-            let _ = egl.swap_interval(display, 0);
+            Self::init_gl(egl, display, config, context, major, minor, shaders)
+        }
+    }
 
-            // A current context is required before glow introspects GL_VERSION.
-            egl.make_current(display, None, None, Some(context))
-                .map_err(|e| format!("eglMakeCurrent failed: {e:?}"))?;
+    /// Shared GL setup once an EGL context exists: make it current, build the
+    /// glow context, compile the vertex shader and the fullscreen-quad VBO.
+    /// Used by both the Wayland constructor and the surfaceless test one.
+    fn init_gl(
+        egl: egl::DynamicInstance<egl::EGL1_5>,
+        display: egl::Display,
+        config: egl::Config,
+        context: egl::Context,
+        major: i32,
+        minor: i32,
+        shaders: ShaderLibrary,
+    ) -> Result<GlPainter, String> {
+        // SAFETY: the context was just created on `display` by the caller;
+        // making it current (surfaceless) is the first use.
+        unsafe {
+        // Do not block the daemon loop on any one monitor's vsync.
+        let _ = egl.swap_interval(display, 0);
 
-            let gl = glow::Context::from_loader_function(|name| {
-                egl.get_proc_address(name)
-                    .map(|f| f as *const c_void)
-                    .unwrap_or(std::ptr::null())
-            });
+        // A current context is required before glow introspects GL_VERSION.
+        egl.make_current(display, None, None, Some(context))
+            .map_err(|e| format!("eglMakeCurrent failed: {e:?}"))?;
 
-            let info = format!(
-                "EGL {major}.{minor} / {} / {}",
-                gl.get_parameter_string(glow::VENDOR),
-                gl.get_parameter_string(glow::RENDERER)
-            );
+        let gl = glow::Context::from_loader_function(|name| {
+            egl.get_proc_address(name)
+                .map(|f| f as *const c_void)
+                .unwrap_or(std::ptr::null())
+        });
 
-            let vertex_shader = compile_shader(&gl, glow::VERTEX_SHADER, transition::VERTEX_SHADER)
-                .map_err(|e| format!("vertex shader: {e}"))?;
+        let info = format!(
+            "EGL {major}.{minor} / {} / {}",
+            gl.get_parameter_string(glow::VENDOR),
+            gl.get_parameter_string(glow::RENDERER)
+        );
 
-            let vbo = gl.create_buffer().map_err(|e| format!("glGenBuffers: {e}"))?;
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-            let quad: [f32; 8] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
-            gl.buffer_data_u8_slice(
-                glow::ARRAY_BUFFER,
-                as_bytes(&quad),
-                glow::STATIC_DRAW,
-            );
-            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-            gl.disable(glow::BLEND);
-            gl.disable(glow::DEPTH_TEST);
-            gl.disable(glow::SCISSOR_TEST);
+        let vertex_shader = compile_shader(&gl, glow::VERTEX_SHADER, transition::VERTEX_SHADER)
+            .map_err(|e| format!("vertex shader: {e}"))?;
 
-            Ok(GlPainter {
-                egl,
-                display,
-                config,
-                context,
-                gl,
-                vbo,
-                attrib_loc: 0,
-                windows: HashMap::new(),
-                programs: HashMap::new(),
-                textures: HashMap::new(),
-                shaders,
-                current: None,
-                vertex_shader,
-                info,
-            })
+        let vbo = gl.create_buffer().map_err(|e| format!("glGenBuffers: {e}"))?;
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+        let quad: [f32; 8] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        gl.buffer_data_u8_slice(
+            glow::ARRAY_BUFFER,
+            as_bytes(&quad),
+            glow::STATIC_DRAW,
+        );
+        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+        gl.disable(glow::BLEND);
+        gl.disable(glow::DEPTH_TEST);
+        gl.disable(glow::SCISSOR_TEST);
+
+        Ok(GlPainter {
+            egl,
+            display,
+            config,
+            context,
+            gl,
+            vbo,
+            attrib_loc: 0,
+            windows: HashMap::new(),
+            programs: HashMap::new(),
+            textures: HashMap::new(),
+            shaders,
+            current: None,
+            vertex_shader,
+            info,
+        })
+        }
+    }
+
+    /// Surfaceless-context constructor for tests: same painter, but rendering
+    /// goes to an offscreen framebuffer instead of a `wl_surface`.
+    /// `EGL_PLATFORM_SURFACELESS_MESA` + `EGL_KHR_surfaceless_context` make
+    /// `make_current` with no surface work on Mesa (llvmpipe included), which
+    /// is what the CPU↔GPU parity test runs on.
+    #[cfg(test)]
+    fn new_surfaceless(shaders: ShaderLibrary) -> Result<GlPainter, String> {
+        // SAFETY: null native display = EGL_DEFAULT_DISPLAY for the surfaceless
+        // platform; everything created here is owned by the returned painter.
+        unsafe {
+            let egl = egl::DynamicInstance::<egl::EGL1_5>::load_required()
+                .map_err(|e| format!("cannot load libEGL: {e}"))?;
+            let display = egl
+                .get_platform_display(
+                    EGL_PLATFORM_SURFACELESS_MESA,
+                    std::ptr::null_mut(),
+                    &[egl::ATTRIB_NONE],
+                )
+                .map_err(|e| format!("eglGetPlatformDisplay(surfaceless) failed: {e:?}"))?;
+            let (major, minor) = egl
+                .initialize(display)
+                .map_err(|e| format!("eglInitialize failed: {e:?}"))?;
+            egl.bind_api(egl::OPENGL_ES_API)
+                .map_err(|e| format!("eglBindAPI(OpenGL ES) failed: {e:?}"))?;
+            let config = egl
+                .choose_first_config(
+                    display,
+                    &[
+                        egl::RED_SIZE,
+                        8,
+                        egl::GREEN_SIZE,
+                        8,
+                        egl::BLUE_SIZE,
+                        8,
+                        egl::ALPHA_SIZE,
+                        0,
+                        egl::SURFACE_TYPE,
+                        egl::PBUFFER_BIT,
+                        egl::RENDERABLE_TYPE,
+                        egl::OPENGL_ES2_BIT,
+                        egl::NONE,
+                    ],
+                )
+                .map_err(|e| format!("eglChooseConfig failed: {e:?}"))?
+                .ok_or_else(|| "no EGL config supports an ES2 surfaceless context".to_string())?;
+            let context = egl
+                .create_context(display, config, None, &[egl::CONTEXT_MAJOR_VERSION, 2, egl::NONE])
+                .map_err(|e| format!("eglCreateContext failed: {e:?}"))?;
+            Self::init_gl(egl, display, config, context, major, minor, shaders)
         }
     }
 
@@ -382,7 +467,52 @@ impl GlPainter {
             return Err(format!("no EGL window for output {key}"));
         };
         let (egl_surface, width, height) = (win.egl_surface, win.width, win.height);
+        let params = self.draw_params(&from, &to, scene, width, height);
 
+        // Copy the program handle out so the painter stays mutable below.
+        let (program_id, locs) = {
+            let program = self.program_for(scene.transition)?;
+            (program.id, program.locs)
+        };
+
+        if self.current != Some(key) {
+            self.egl
+                .make_current(
+                    self.display,
+                    Some(egl_surface),
+                    Some(egl_surface),
+                    Some(self.context),
+                )
+                .map_err(|e| format!("eglMakeCurrent failed: {e:?}"))?;
+            self.current = Some(key);
+        }
+
+        self.draw(program_id, &locs, &from, &to, scene, &params);
+
+        // Read before swapping: the back buffer is what we just drew.
+        if let Some(path) = dump {
+            if let Err(e) = self.read_back(width, height, path) {
+                eprintln!("welp: cannot dump frame: {e}");
+            }
+        }
+
+        self.egl
+            .swap_buffers(self.display, egl_surface)
+            .map_err(|e| format!("eglSwapBuffers failed: {e:?}"))?;
+
+        self.trim_textures(scene);
+        Ok(())
+    }
+
+    /// Target size, cover crops and radial radius for one draw.
+    fn draw_params(
+        &self,
+        from: &GpuTexture,
+        to: &GpuTexture,
+        scene: &Scene,
+        width: i32,
+        height: i32,
+    ) -> DrawParams {
         // Which crop the shaders sample from: this output's own cover crop, or one
         // image spanning the whole desktop bounding box.
         let (crop_w, crop_h) = match scene.plane {
@@ -407,28 +537,28 @@ impl GlPainter {
             };
             canvas.max_radius()
         };
+        DrawParams { width, height, radius, from_rect, to_rect }
+    }
 
-        // Copy the program handle out so the painter stays mutable below.
-        let (program_id, locs, attrib_loc) = {
-            let program = self.program_for(scene.transition)?;
-            (program.id, program.locs, self.attrib_loc)
-        };
-
-        if self.current != Some(key) {
-            self.egl
-                .make_current(
-                    self.display,
-                    Some(egl_surface),
-                    Some(egl_surface),
-                    Some(self.context),
-                )
-                .map_err(|e| format!("eglMakeCurrent failed: {e:?}"))?;
-            self.current = Some(key);
-        }
-
+    /// The one place uniforms are set and the quad is drawn. Shared by
+    /// `paint` (window surface) and the test-only `paint_offscreen`
+    /// (framebuffer), so the CPU↔GPU parity test exercises the production
+    /// draw rather than a copy of it. The caller must have the context
+    /// current and the target bound.
+    fn draw(
+        &self,
+        program_id: glow::Program,
+        locs: &Locs,
+        from: &GpuTexture,
+        to: &GpuTexture,
+        scene: &Scene,
+        params: &DrawParams,
+    ) {
+        let (width, height) = (params.width, params.height);
         let width_f = width as f32;
         let height_f = height as f32;
-
+        let (from_rect, to_rect, radius) = (params.from_rect, params.to_rect, params.radius);
+        let attrib_loc = self.attrib_loc;
         // SAFETY: GL state is set on this painter's own context.
         unsafe {
             self.gl.viewport(0, 0, width, height);
@@ -478,46 +608,122 @@ impl GlPainter {
             self.gl
                 .vertex_attrib_pointer_f32(attrib_loc, 2, glow::FLOAT, false, 8, 0);
             self.gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-
-            // Read before swapping: the back buffer is what we just drew.
-            if let Some(path) = dump {
-                if let Err(e) = self.read_back(width, height, path) {
-                    eprintln!("welp: cannot dump frame: {e}");
-                }
-            }
-
-            self.egl
-                .swap_buffers(self.display, egl_surface)
-                .map_err(|e| format!("eglSwapBuffers failed: {e:?}"))?;
         }
+    }
 
-        self.trim_textures(scene);
-        Ok(())
+    /// Test-only: draw `scene` into an offscreen framebuffer and read it back
+    /// as top-down RGBA. This is the headless counterpart of the
+    /// `WELP_DUMP_FRAMES` debugging aid, and what the CPU↔GPU parity test
+    /// compares against `transition::blend_rows`.
+    #[cfg(test)]
+    fn paint_offscreen(&mut self, scene: &Scene) -> Result<Vec<u8>, String> {
+        let to = self.texture_for(scene.to)?;
+        let from = match scene.from {
+            Some(p) => self.texture_for(p)?,
+            None => to.clone(),
+        };
+        let (width, height) = scene.geom.buffer_size();
+        let params = self.draw_params(&from, &to, scene, width, height);
+        let (program_id, locs) = {
+            let program = self.program_for(scene.transition)?;
+            (program.id, program.locs)
+        };
+        self.egl
+            .make_current(self.display, None, None, Some(self.context))
+            .map_err(|e| format!("eglMakeCurrent(surfaceless) failed: {e:?}"))?;
+        self.current = None;
+
+        // SAFETY: the surfaceless context is current and every GL object
+        // touched here is created and destroyed by this call.
+        let pixels = unsafe {
+            let fb = self.gl.create_framebuffer().map_err(|e| e.to_string())?;
+            let tex = self.gl.create_texture().map_err(|e| e.to_string())?;
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+            self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+            self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+            self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+            let empty = vec![0u8; (width.max(1) * height.max(1) * 4) as usize];
+            self.gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA as i32,
+                width,
+                height,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(&empty)),
+            );
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fb));
+            self.gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(tex),
+                0,
+            );
+            if self.gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
+                self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                self.gl.delete_framebuffer(fb);
+                self.gl.delete_texture(tex);
+                return Err("offscreen framebuffer is incomplete".to_string());
+            }
+            self.draw(program_id, &locs, &from, &to, scene, &params);
+            let mut raw = vec![0u8; empty.len()];
+            self.gl.read_pixels(
+                0,
+                0,
+                width,
+                height,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut raw)),
+            );
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            self.gl.delete_framebuffer(fb);
+            self.gl.delete_texture(tex);
+            // GL's origin is bottom-left; the CPU reference is top-down.
+            let stride = (width.max(1) * 4) as usize;
+            let mut flipped = vec![0u8; raw.len()];
+            for y in 0..height.max(1) as usize {
+                let src = (height.max(1) as usize - 1 - y) * stride;
+                flipped[y * stride..(y + 1) * stride]
+                    .copy_from_slice(&raw[src..src + stride]);
+            }
+            flipped
+        };
+        Ok(pixels)
     }
 
     /// Read the current framebuffer back and save it as RGBA PNG (top-down).
-    unsafe fn read_back(&self, width: i32, height: i32, path: &Path) -> Result<(), String> {
-        let w = width.max(1) as usize;
-        let h = height.max(1) as usize;
-        let mut pixels = vec![0u8; w * h * 4];
-        self.gl.read_pixels(
-            0,
-            0,
-            w as i32,
-            h as i32,
-            glow::RGBA,
-            glow::UNSIGNED_BYTE,
-            glow::PixelPackData::Slice(Some(&mut pixels)),
-        );
-        // GL's origin is bottom-left, PNG's is top-left.
-        let stride = w * 4;
-        let mut flipped = vec![0u8; pixels.len()];
-        for y in 0..h {
-            let src = (h - 1 - y) * stride;
-            flipped[y * stride..(y + 1) * stride].copy_from_slice(&pixels[src..src + stride]);
+    /// Private: the only caller is `paint`'s dump path, with the context
+    /// current (it has just drawn).
+    fn read_back(&self, width: i32, height: i32, path: &Path) -> Result<(), String> {
+        // SAFETY: our own context, made current by the caller (`paint`).
+        unsafe {
+            let w = width.max(1) as usize;
+            let h = height.max(1) as usize;
+            let mut pixels = vec![0u8; w * h * 4];
+            self.gl.read_pixels(
+                0,
+                0,
+                w as i32,
+                h as i32,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut pixels)),
+            );
+            // GL's origin is bottom-left, PNG's is top-left.
+            let stride = w * 4;
+            let mut flipped = vec![0u8; pixels.len()];
+            for y in 0..h {
+                let src = (h - 1 - y) * stride;
+                flipped[y * stride..(y + 1) * stride].copy_from_slice(&pixels[src..src + stride]);
+            }
+            image::save_buffer(path, &flipped, w as u32, h as u32, image::ColorType::Rgba8)
+                .map_err(|e| format!("{}: {e}", path.display()))
         }
-        image::save_buffer(path, &flipped, w as u32, h as u32, image::ColorType::Rgba8)
-            .map_err(|e| format!("{}: {e}", path.display()))
     }
 
     /// Keep at most a handful of decoded wallpapers resident.
@@ -598,5 +804,131 @@ fn compile_shader(
             return Err(format!("compile failed ({first}): {log}"));
         }
         Ok(shader)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transition::{blend_rows, Builtin, Canvas, Order, Plane};
+
+    /// Same gradient pair the CPU-reference tests use, so resampling presets
+    /// (slide/zoom/ripple) actually move pixels.
+    fn gradient(w: usize, h: usize, to: bool) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            for x in 0..w {
+                if to {
+                    buf.extend_from_slice(&[
+                        (200 - (x * 3 % 200)) as u8,
+                        (210 - (y * 5 % 210)) as u8,
+                        220,
+                        255,
+                    ]);
+                } else {
+                    buf.extend_from_slice(&[(x * 4 % 256) as u8, (y * 9 % 256) as u8, 30, 255]);
+                }
+            }
+        }
+        buf
+    }
+
+    /// Headless CPU↔GPU parity: render every preset at intermediate progress
+    /// through the production GL draw path (offscreen FBO, surfaceless EGL —
+    /// no compositor needed) and compare against the scalar CPU reference
+    /// `blend_rows`. This replaces the manual `WELP_DUMP_FRAMES` eyeball
+    /// check: a visual tweak made on only one side now fails here.
+    ///
+    /// Tolerances are per-channel absolute differences over all pixels: the
+    /// mean must be within rounding distance, and only a small fraction of
+    /// pixels may differ by more than 16 LSB (float-vs-fixed-point sampling
+    /// on edges, and sin-hash threshold flips in `dissolve`).
+    #[test]
+    fn gpu_frames_match_cpu_reference_at_intermediate_progress() {
+        let mut painter = match GlPainter::new_surfaceless(ShaderLibrary::new(None)) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("skipping GPU parity test, surfaceless EGL unavailable: {e}");
+                return;
+            }
+        };
+        let (w, h) = (64usize, 36usize);
+        let dir = std::env::temp_dir().join(format!("welp-gpu-parity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let from_buf = gradient(w, h, false);
+        let to_buf = gradient(w, h, true);
+        let from_path = dir.join("from.png");
+        let to_path = dir.join("to.png");
+        image::save_buffer(&from_path, &from_buf, w as u32, h as u32, image::ColorType::Rgba8)
+            .unwrap();
+        image::save_buffer(&to_path, &to_buf, w as u32, h as u32, image::ColorType::Rgba8)
+            .unwrap();
+
+        let canvas = Canvas::single(w, h);
+        let geom = OutputGeom {
+            origin: (0.0, 0.0),
+            size: (w as f32, h as f32),
+            scale: 1,
+        };
+        let mut failures = Vec::new();
+        for kind in Builtin::ALL {
+            for p in [0.25f32, 0.5, 0.75] {
+                let mut cpu = vec![0u8; w * h * 4];
+                blend_rows(
+                    *kind, &canvas, p, &from_buf, &to_buf, w, h, w, h, 0, h, &mut cpu,
+                    Order::Rgba,
+                );
+                let scene = Scene {
+                    from: Some(&from_path),
+                    to: &to_path,
+                    progress: p,
+                    transition: kind.name(),
+                    time: 0.0,
+                    geom,
+                    desktop_size: (w as f32, h as f32),
+                    plane: Plane::PerOutput,
+                    origin_px: (w as f32 * 0.5, h as f32 * 0.5),
+                };
+                let gpu = painter.paint_offscreen(&scene).unwrap();
+                assert_eq!(gpu.len(), cpu.len());
+                let (mut sum, mut max, mut over16, mut over48) = (0u64, 0i32, 0usize, 0usize);
+                for px in cpu.chunks_exact(4).zip(gpu.chunks_exact(4)) {
+                    let mut worst = 0i32;
+                    for c in 0..4 {
+                        let d = (px.0[c] as i32 - px.1[c] as i32).abs();
+                        sum += d as u64;
+                        worst = worst.max(d);
+                    }
+                    max = max.max(worst);
+                    if worst > 16 {
+                        over16 += 1;
+                    }
+                    if worst > 48 {
+                        over48 += 1;
+                    }
+                }
+                let pixels = (w * h) as f64;
+                let mean = sum as f64 / (pixels * 4.0);
+                let frac16 = over16 as f64 / pixels;
+                let frac48 = over48 as f64 / pixels;
+                eprintln!(
+                    "parity {:<8} p={p:.2} mean={mean:.3} max={max} >16={:.2}% >48={:.2}%",
+                    kind.name(),
+                    frac16 * 100.0,
+                    frac48 * 100.0
+                );
+                if !(mean <= 2.0 && frac16 <= 0.02 && frac48 <= 0.002) {
+                    failures.push(format!(
+                        "{} p={p}: mean={mean:.3} max={max} >16={:.2}% >48={:.2}%",
+                        kind.name(),
+                        frac16 * 100.0,
+                        frac48 * 100.0
+                    ));
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(failures.is_empty(), "GPU/CPU parity failures:\n{}", failures.join("\n"));
     }
 }
