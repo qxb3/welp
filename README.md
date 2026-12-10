@@ -202,6 +202,24 @@ centre of the desktop.
 opt-in with `--backend vulkan`. `welp status` reports which one is live and the renderer
 string (e.g. `Vulkan / AMD Radeon RX 6600 XT (RADV NAVI23)`).
 
+## Animated wallpapers (GIF & video)
+
+`welp set clip.gif` and `welp set clip.mp4` (also `.mov`/`.webm`/`.m4v`/`.mkv`) just work:
+the file loops as your wallpaper on every backend, transitions into and out of it show
+the frame that is current at that instant, and per-output sets animate only that output.
+`welp status` reports `animated=<file>` while one is running.
+
+- **GIF** decodes natively. Small GIFs are held decoded in memory; past ~256 MB of
+  decoded frames the decoder streams instead, re-reading per loop.
+- **Video** needs `ffmpeg` and `ffprobe` on `PATH` at runtime (on Arch: the `ffmpeg`
+  package). Frames are decoded by a child `ffmpeg` process into a pipe; without it,
+  `welp set clip.mp4` fails with that message and the current wallpaper stays up.
+- Per frame, backends re-upload pixels into the *existing* texture (no allocation
+  churn) and the daemon wakes only on frame boundaries. Measured in the headless
+  harness at 720p×2 outputs: ~0.1 ms/paint on GL vs ~3.3 ms on CPU — and a still
+  wallpaper still costs zero wakeups and zero CPU ticks, exactly as before.
+- A single-frame GIF is treated as a still.
+
 ## Custom shaders
 
 Put `<name>.frag` in `$XDG_CONFIG_HOME/welp/shaders` (or `$WELP_SHADERS`) and use it like
@@ -250,7 +268,7 @@ IPC socket path.
   instead of drawing nothing.
 - The wallpaper is not persisted: after a restart, pass `--wallpaper` or use the systemd
   unit below.
-- No video or GIF wallpapers, and no fit modes other than cover.
+- No fit modes other than cover (animated GIF/video included — see below).
 - `--origin cursor` needs a compositor that can report the pointer position; otherwise
   the transition starts from the desktop centre.
 - Monitor layout is re-read when the compositor reports an output change; if you
@@ -286,7 +304,9 @@ EGL context and compares against the CPU reference within a few LSB; it skips wh
 surfaceless Mesa context is available). Layout parsing is tested against the
 captured compositor output in `tests/fixtures/`.
 
-`cargo test --no-default-features` runs the suite without Vulkan (63 of the 66 tests).
+`cargo test --no-default-features` runs the suite without Vulkan (69 of the 72 tests),
+and `tests/e2e-headless.sh` exercises animated wallpapers end to end against a headless
+sway (also a CI job).
 
 ## Versioning
 

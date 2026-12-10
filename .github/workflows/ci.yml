@@ -40,3 +40,23 @@ jobs:
           cargo build --no-default-features
           ./target/debug/welp --version
           ./target/debug/welp list-transitions | grep -qx fade
+
+  # Full end-to-end run against a headless sway: animated GIF/MP4 wallpapers
+  # asserted by screenshot pixels, frame logs and CPU-tick idleness. The GL
+  # and Vulkan scenarios render through Mesa llvmpipe in the runner; each
+  # backend scenario skips (without failing) if its backend cannot start.
+  e2e-headless:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libwayland-dev libffi-dev libshaderc-dev \
+            libegl-mesa0 libgl1-mesa-dri \
+            sway grim ffmpeg python3-pil
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: headless sway e2e (animated wallpapers)
+        run: ./tests/e2e-headless.sh

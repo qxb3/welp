@@ -1,0 +1,283 @@
+#!/usr/bin/env bash
+# End-to-end harness for welp animated wallpapers (and the still path it
+# must not regress), run against a *headless sway* compositor:
+#
+#   sway (headless, 2×1280×720 outputs) → welp daemon → grim screenshots
+#
+# Assertions are pixel-based (sampled output colours), log-based
+# (WELP_FRAME_LOG paint counts/timings, /proc CPU ticks) and status-based
+# (the IPC `animated=` field). Timing-sensitive checks assert *sets* of
+# observed colours over a sampling window rather than exact sequences, so
+# scheduler jitter does not flake the run.
+#
+# Usage:  tests/e2e-headless.sh            (BUILD=0 to reuse an existing binary)
+# Env:    WELP_BIN=path  KEEP_WORK=1 (keep temp dir on exit)
+# Missing sway/ffmpeg/grim/python3-PIL → SKIP (exit 0). Any failed check → exit 1.
+
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+WELP_BIN="${WELP_BIN:-$ROOT/target/debug/welp}"
+PASS=0; FAIL=0; SKIPS=()
+note() { echo "== $*"; }
+ok()   { PASS=$((PASS+1)); echo "ok   - $*"; }
+bad()  { FAIL=$((FAIL+1)); echo "FAIL - $*"; }
+skip() { SKIPS+=("$*"); echo "skip - $*"; }
+check() { # check <description> <condition...>
+  local desc="$1"; shift
+  if "$@" >/dev/null 2>&1; then ok "$desc"; else bad "$desc"; fi
+}
+
+for tool in sway swaymsg ffmpeg ffprobe grim python3; do
+  command -v "$tool" >/dev/null || { echo "SKIP: $tool not found"; exit 0; }
+done
+python3 -c 'import PIL' 2>/dev/null || { echo "SKIP: python3 PIL not found"; exit 0; }
+
+WORK="$(mktemp -d /tmp/welp-e2e.XXXXXX)"
+export XDG_RUNTIME_DIR="$WORK/xdg"
+mkdir -p "$XDG_RUNTIME_DIR/empty-bin"
+chmod 700 "$XDG_RUNTIME_DIR"
+export WAYLAND_DISPLAY="wayland-1"
+# Never leak the host session into detection: welp must see *this* sway.
+unset HYPRLAND_INSTANCE_SIGNATURE NIRI_SOCKET
+export XDG_CURRENT_DESKTOP="sway"
+
+SWAY_PID=""; DAEMON_PID=""
+cleanup() {
+  if [ -n "$DAEMON_PID" ]; then
+    "$WELP_BIN" stop >/dev/null 2>&1
+    sleep 0.3
+    kill "$DAEMON_PID" 2>/dev/null
+  fi
+  [ -n "$SWAY_PID" ] && kill "$SWAY_PID" 2>/dev/null
+  if [ "${KEEP_WORK:-0}" = "1" ]; then
+    echo "work dir kept: $WORK"
+  else
+    rm -rf "$WORK"
+  fi
+}
+trap cleanup EXIT
+
+# --- build ---------------------------------------------------------------
+if [ "${BUILD:-1}" = "1" ]; then
+  note "building welp (default features, falling back to --no-default-features)"
+  if ! (cd "$ROOT" && cargo build 2>"$WORK/build.log"); then
+    echo "default build failed, retrying without vulkan (see $WORK/build.log)"
+    (cd "$ROOT" && cargo build --no-default-features 2>>"$WORK/build.log") \
+      || { echo "BUILD FAILED"; sed -n '1,40p' "$WORK/build.log"; exit 1; }
+  fi
+fi
+[ -x "$WELP_BIN" ] || { echo "no welp binary at $WELP_BIN"; exit 1; }
+
+# --- fixtures --------------------------------------------------------------
+note "generating fixtures in $WORK"
+ffmpeg -y -v error -f lavfi -i color=c=red:s=320x180:d=1 -frames:v 1 "$WORK/red.png"
+# GIF: blue 0.7s + lime 0.7s (1.4s loop — deliberately not a round second,
+# so periodic sampling cannot alias onto one phase).
+ffmpeg -y -v error \
+  -f lavfi -i "color=c=blue:s=320x180:d=0.7:r=10,format=rgb8" \
+  -f lavfi -i "color=c=lime:s=320x180:d=0.7:r=10,format=rgb8" \
+  -filter_complex "[0][1]concat=n=2:v=1:a=0,format=rgb8" "$WORK/anim.gif"
+# MP4: blue 0.6s + lime 0.6s (1.2s loop), x264 with mpeg4 fallback.
+ffmpeg -y -v error \
+  -f lavfi -i "color=c=blue:s=320x180:d=0.6:r=10" \
+  -f lavfi -i "color=c=lime:s=320x180:d=0.6:r=10" \
+  -filter_complex "[0][1]concat=n=2:v=1:a=0,format=yuv420p" \
+  -c:v libx264 -pix_fmt yuv420p "$WORK/anim.mp4" 2>/dev/null \
+|| ffmpeg -y -v error \
+  -f lavfi -i "color=c=blue:s=320x180:d=0.6:r=10" \
+  -f lavfi -i "color=c=lime:s=320x180:d=0.6:r=10" \
+  -filter_complex "[0][1]concat=n=2:v=1:a=0,format=yuv420p" \
+  -c:v mpeg4 -pix_fmt yuv420p "$WORK/anim.mp4"
+
+# --- sway (headless) ---------------------------------------------------------
+cat >"$WORK/sway.conf" <<'EOF'
+output HEADLESS-1 resolution 1280x720 position 0,0
+output HEADLESS-2 resolution 1280x720 position 1280,0
+EOF
+note "starting headless sway"
+WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=2 sway -c "$WORK/sway.conf" >"$WORK/sway.log" 2>&1 &
+SWAY_PID=$!
+for _ in $(seq 1 100); do
+  [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ] && [ -S "$XDG_RUNTIME_DIR"/sway-ipc.*.sock ] && break
+  kill -0 "$SWAY_PID" 2>/dev/null || { echo "sway died:"; cat "$WORK/sway.log"; exit 1; }
+  sleep 0.1
+done
+export SWAYSOCK="$(echo "$XDG_RUNTIME_DIR"/sway-ipc.*.sock)"
+swaymsg -t get_outputs >/dev/null 2>&1 || { echo "swaymsg cannot talk to harness sway"; exit 1; }
+note "sway up (SWAYSOCK=$SWAYSOCK)"
+
+# --- helpers -----------------------------------------------------------------
+status() { "$WELP_BIN" status 2>&1; }
+centre() { # centre <png> [x] [y] → "r,g,b"
+  python3 - "$1" "${2:-640}" "${3:-360}" <<'PY'
+import sys
+from PIL import Image
+im = Image.open(sys.argv[1]).convert("RGB")
+print(",".join(str(c) for c in im.getpixel((int(sys.argv[2]), int(sys.argv[3])))))
+PY
+}
+classify() { # "<r,g,b>" → red|blue|lime|other
+  python3 -c "
+import sys
+r,g,b = map(int, sys.argv[1].split(','))
+cands = {'red':(255,0,0),'blue':(0,0,255),'lime':(0,255,0)}
+best = min(cands, key=lambda k: sum((a-c)**2 for a,c in zip((r,g,b), cands[k])))
+d = sum((a-c)**2 for a,c in zip((r,g,b), cands[best]))
+print(best if d < 120*120 else 'other')
+" "$1"
+}
+sample_colours() { # sample_colours <n> <interval_s> [x] [y] → unique classified colours, space-separated
+  local n="$1" iv="$2" x="${3:-640}" y="${4:-360}" f
+  local out=""
+  for i in $(seq 1 "$n"); do
+    f="$WORK/sample.png"
+    grim "$f" >/dev/null 2>&1 || { echo "grim failed"; return 1; }
+    out="$out $(classify "$(centre "$f" "$x" "$y")")"
+    [ "$i" -lt "$n" ] && sleep "$iv"
+  done
+  echo "$out" | tr ' ' '\n' | sort -u | tr '\n' ' '
+}
+framelines() { wc -l < "$1" 2>/dev/null || echo 0; }
+paint_us_median() { # paint_us_median <frame_log> → median µs in col 4, or "?"
+  awk 'NF>=4 {print $4}' "$1" 2>/dev/null | sort -n | awk 'NF{a[NR]=$1}END{if(NR)print a[int(NR/2)]; else print "?"}'
+}
+cpu_ticks() { awk '{print $14+$15}' "/proc/$1/stat" 2>/dev/null || echo 0; }
+
+start_daemon() { # start_daemon <backend> <frame_log> [extra env assignments...]
+  local backend="$1" log="$2"; shift 2
+  env "$@" WELP_FRAME_LOG="$log" "$WELP_BIN" daemon --backend "$backend" \
+      --wallpaper "$WORK/red.png" >"$WORK/welp-$backend.log" 2>&1 &
+  DAEMON_PID=$!
+  for _ in $(seq 1 100); do
+    "$WELP_BIN" ping >/dev/null 2>&1 && return 0
+    kill -0 "$DAEMON_PID" 2>/dev/null || { echo "daemon died:"; cat "$WORK/welp-$backend.log"; return 1; }
+    sleep 0.1
+  done
+  echo "daemon did not answer ping"; return 1
+}
+stop_daemon() {
+  "$WELP_BIN" stop >/dev/null 2>&1
+  for _ in $(seq 1 50); do kill -0 "$DAEMON_PID" 2>/dev/null || break; sleep 0.1; done
+  kill "$DAEMON_PID" 2>/dev/null; DAEMON_PID=""
+}
+
+# === CPU backend: still → GIF → MP4 (loop) → still → per-output GIF =========
+note "scenario: cpu backend"
+start_daemon cpu "$WORK/cpu-frames.log" || exit 1
+sleep 0.5
+st="$(status)"
+echo "$st" | grep -q "backend=cpu" && ok "status shows cpu backend" || bad "status shows cpu backend ($st)"
+echo "$st" | grep -q "animated=no" && ok "still wallpaper: animated=no" || bad "still wallpaper: animated=no ($st)"
+[ "$(classify "$(centre "$WORK/shot.png" 2>/dev/null || { grim "$WORK/shot.png"; centre "$WORK/shot.png"; })")" = "red" ] \
+  && ok "still wallpaper renders red" || bad "still wallpaper renders red"
+echo "$st" | grep -q "layout=sway" && ok "layout detected from harness sway" || bad "layout detected from harness sway ($st)"
+
+t0=$(cpu_ticks "$DAEMON_PID"); n0=$(framelines "$WORK/cpu-frames.log")
+sleep 1.0
+t1=$(cpu_ticks "$DAEMON_PID"); n1=$(framelines "$WORK/cpu-frames.log")
+[ $((t1-t0)) -le 2 ] && ok "static idle costs ~0 CPU ticks ($((t1-t0)) in 1s)" || bad "static idle CPU ticks ($((t1-t0)))"
+[ "$((n1-n0))" = "0" ] && ok "static idle paints nothing" || bad "static idle painted $((n1-n0)) frames"
+
+"$WELP_BIN" set "$WORK/anim.gif" --transition fade --duration 300 >/dev/null
+sleep 0.4
+echo "$(status)" | grep -q "animated=anim.gif" && ok "gif: status animated=anim.gif" || bad "gif: status animated=anim.gif ($(status))"
+n0=$(framelines "$WORK/cpu-frames.log")
+cols="$(sample_colours 8 0.35)"
+echo "gif samples: $cols"
+echo "$cols" | grep -qw blue && echo "$cols" | grep -qw lime \
+  && ok "gif animates under compositor (blue+lime seen)" || bad "gif colours seen: $cols"
+n1=$(framelines "$WORK/cpu-frames.log")
+[ $((n1-n0)) -ge 4 ] && ok "gif paints advancing frames ($((n1-n0)) over sampling window)" || bad "gif frame count delta $((n1-n0))"
+note "cpu gif paint_us median: $(paint_us_median "$WORK/cpu-frames.log") µs"
+
+"$WELP_BIN" set "$WORK/anim.mp4" --transition fade --duration 200 >/dev/null
+sleep 0.4
+echo "$(status)" | grep -q "animated=anim.mp4" && ok "mp4: status animated=anim.mp4" || bad "mp4: status animated=anim.mp4 ($(status))"
+cols="$(sample_colours 10 0.3)"
+echo "mp4 samples: $cols"
+echo "$cols" | grep -qw blue && echo "$cols" | grep -qw lime \
+  && ok "mp4 animates and loops (blue+lime over >2 loops)" || bad "mp4 colours seen: $cols"
+note "cpu mp4 paint_us median: $(paint_us_median "$WORK/cpu-frames.log") µs"
+
+# Back to still: animation source (and its ffmpeg child) must be gone.
+"$WELP_BIN" set "$WORK/red.png" --transition wipe --duration 300 >/dev/null
+sleep 0.8
+echo "$(status)" | grep -q "animated=no" && ok "back to still: animated=no" || bad "back to still: animated=no ($(status))"
+if pgrep -P "$DAEMON_PID" >/dev/null 2>&1; then
+  bad "ffmpeg child still running after leaving mp4"
+else
+  ok "ffmpeg child reaped after leaving mp4"
+fi
+n0=$(framelines "$WORK/cpu-frames.log"); sleep 0.7; n1=$(framelines "$WORK/cpu-frames.log")
+[ "$((n1-n0))" = "0" ] && ok "still again: no further paints" || bad "still again painted $((n1-n0))"
+
+# Per-output animation: HEADLESS-1 animates, HEADLESS-2 stays red.
+"$WELP_BIN" set "$WORK/anim.gif" --output HEADLESS-1 --transition fade --duration 200 >/dev/null
+sleep 0.4
+cols1="$(sample_colours 6 0.35 640 360)"
+cols2="$(sample_colours 2 0.2 1920 360)"
+echo "per-output: left=$cols1 right=$cols2"
+{ echo "$cols1" | grep -qw blue && echo "$cols1" | grep -qw lime; } \
+  && ok "per-output gif animates on HEADLESS-1" || bad "per-output left colours: $cols1"
+{ echo "$cols2" | grep -qw red && ! echo "$cols2" | grep -qw blue && ! echo "$cols2" | grep -qw lime; } \
+  && ok "per-output: HEADLESS-2 stays red" || bad "per-output right colours: $cols2"
+stop_daemon
+
+# === GL backend (best-effort: headless EGL may be unavailable) ==============
+note "scenario: gl backend"
+if start_daemon gl "$WORK/gl-frames.log"; then
+  sleep 0.5
+  if status | grep -q "backend=gl"; then
+    "$WELP_BIN" set "$WORK/anim.gif" --transition fade --duration 300 >/dev/null
+    sleep 0.4
+    cols="$(sample_colours 8 0.35)"
+    echo "gl gif samples: $cols"
+    echo "$cols" | grep -qw blue && echo "$cols" | grep -qw lime \
+      && ok "gl gif animates (blue+lime seen)" || bad "gl gif colours seen: $cols"
+    note "gl gif paint_us median: $(paint_us_median "$WORK/gl-frames.log") µs"
+  else
+    skip "gl backend unavailable in this host's headless EGL ($(status | cut -d' ' -f1))"
+  fi
+  stop_daemon
+else
+  skip "gl daemon failed to start in headless EGL"
+  DAEMON_PID=""
+fi
+
+# === Vulkan backend (best-effort, needs the vulkan feature + a device) =====
+note "scenario: vulkan backend"
+if start_daemon vulkan "$WORK/vk-frames.log"; then
+  sleep 0.5
+  if status | grep -q "backend=vulkan"; then
+    "$WELP_BIN" set "$WORK/anim.gif" --transition fade --duration 300 >/dev/null
+    sleep 0.4
+    cols="$(sample_colours 8 0.35)"
+    echo "vk gif samples: $cols"
+    echo "$cols" | grep -qw blue && echo "$cols" | grep -qw lime \
+      && ok "vulkan gif animates (blue+lime seen)" || bad "vulkan gif colours seen: $cols"
+    note "vk gif paint_us median: $(paint_us_median "$WORK/vk-frames.log") µs"
+  else
+    skip "vulkan backend unavailable here ($(status | cut -d' ' -f1))"
+  fi
+  stop_daemon
+else
+  skip "vulkan daemon failed to start here"
+  DAEMON_PID=""
+fi
+
+# === MP4 without ffmpeg in PATH must fail cleanly ==========================
+note "scenario: mp4 with no ffmpeg on PATH"
+start_daemon cpu "$WORK/noffmpeg-frames.log" "PATH=$WORK/empty-bin" || exit 1
+out="$("$WELP_BIN" set "$WORK/anim.mp4" 2>&1)"
+if echo "$out" | grep -qi ffmpeg && echo "$(status)" | grep -q "animated=no"; then
+  ok "mp4 without ffmpeg: set fails with ffmpeg hint, wallpaper intact"
+else
+  bad "mp4 without ffmpeg: out=[$out] status=[$(status)]"
+fi
+stop_daemon
+
+echo
+echo "PASS=$PASS FAIL=$FAIL SKIPS=${#SKIPS[@]}"
+[ "${#SKIPS[@]}" -gt 0 ] && printf 'skip - %s\n' "${SKIPS[@]}"
+[ "$FAIL" = "0" ]

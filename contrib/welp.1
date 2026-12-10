@@ -34,7 +34,9 @@ Run the daemon. One process per session; it creates a layer surface per output a
 repaints only while a transition is running.
 .TP
 .BI set " IMAGE"
-Change the wallpaper, animated. Images may be PNG, JPEG or WebP.
+Change the wallpaper, animated. Images may be PNG, JPEG or WebP; GIF and video
+files (mp4, mov, webm, m4v, mkv) loop as animated wallpapers. Video needs
+ffmpeg/ffprobe on PATH at runtime.
 .TP
 .B list\-transitions
 List the built\-in transitions plus any
