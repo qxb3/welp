@@ -7,7 +7,7 @@
 
 A very cool Wayland wallpaper daemon.
 
-[![eight transitions sweeping a three-monitor desktop — two below, one above](docs/demo.webp)](docs/demo.mp4)
+https://github.com/user-attachments/assets/7dcb3d5f-0a7c-4412-bf89-2768a4e6c02f
 
 - **One transition, one desktop.** Every preset — and every shader you write — works in
   *desktop* coordinates, so a circle is a single circle centred on the desk and a wipe
