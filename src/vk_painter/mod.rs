@@ -44,7 +44,7 @@ const FRAMES_IN_FLIGHT: usize = 2;
 
 /// Bytes of the parameter block; must match the layout in
 /// [`transition::SHADER_PREAMBLE_VK`] and [`Push`].
-const PARAM_SIZE: u32 = 112;
+const PARAM_SIZE: u32 = 120;
 
 fn main_cstr() -> &'static CStr {
     c"main"
@@ -182,6 +182,7 @@ struct Push {
     to_709: f32,
     from_full: f32,
     to_full: f32,
+    direction: [f32; 2],
 }
 
 impl VkPainter {

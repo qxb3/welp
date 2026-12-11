@@ -52,6 +52,7 @@ impl Daemon {
             desktop_size: self.desktop,
             plane: self.plane,
             origin_px: self.origin_px,
+            direction: self.direction_vec,
         };
 
         // Debug aid: snapshot the frame once per 25% of the transition.

@@ -198,6 +198,7 @@ impl CpuPainter {
             scale: scene.geom.scale.max(1) as f32,
             plane: scene.plane,
             origin_px: scene.origin_px,
+            direction: scene.direction,
         };
         let (src_w, src_h) = canvas.source_size();
         let to = self.scaled_for(scene.to, src_w, src_h)?;

@@ -25,6 +25,7 @@
 //! uniform vec2 u_output_size;     // this output's size in desktop pixels
 //! uniform vec2 u_desktop_size;    // bounding box of all outputs, desktop pixels
 //! uniform vec2 u_origin;          // effect origin in desktop pixels
+//! uniform vec2 u_direction;       // unit travel direction, desktop pixel space
 //! uniform float u_radius;         // distance from u_origin to the farthest desktop corner
 //! uniform float u_plane;          // 0 = per-output cover, 1 = one desktop-wide image
 //! uniform float u_time;           // seconds since the transition started
@@ -36,6 +37,10 @@
 //! vec4 ww_from_p(vec2 puv);       // previous wallpaper at a picture uv
 //! vec4 ww_to_p(vec2 puv);         // next wallpaper at a picture uv
 //! float ww_sweep(float p);        // desktop-wide progress seen from this output
+//! float ww_along(vec2 duv);       // 0..1 along u_direction across the desktop
+//! float ww_perp(vec2 duv);        // pixels perpendicular to u_direction (from far edge)
+//! float ww_sweep_dir(float p);    // ww_sweep generalized to u_direction
+//! float ww_along_pic(vec2 puv);   // ww_along in picture space (for slide-style offsets)
 //! float ww_dist(vec2 duv);        // 0 at u_origin, 1 at the farthest desktop corner
 //! float ww_hash(vec2 p);          // stable 0..1 noise
 //! ```
@@ -182,6 +187,9 @@ pub struct Canvas {
     pub plane: Plane,
     /// Effect origin (circle/ripple centre) in desktop pixels.
     pub origin_px: (f32, f32),
+    /// Unit travel direction in desktop pixel space (y down): `wipe`'s edge
+    /// moves this way, `slide`'s picture offsets this way.
+    pub direction: (f32, f32),
 }
 
 impl Canvas {
@@ -195,6 +203,7 @@ impl Canvas {
             scale: 1.0,
             plane: Plane::PerOutput,
             origin_px: (size.0 * 0.5, size.1 * 0.5),
+            direction: (1.0, 0.0),
         }
     }
 
@@ -264,6 +273,76 @@ impl Canvas {
             ),
         };
         ((p - (1.0 - left - wide)) / wide.max(1e-4)).clamp(0.0, 1.0)
+    }
+
+    /// Projection range of an axis-aligned rect onto a unit direction:
+    /// (min, max) of `dot(corner, dir)` over the rect's four corners.
+    fn proj_range(dir: (f32, f32), size: (f32, f32)) -> (f32, f32) {
+        let lo = (dir.0 * size.0).min(0.0) + (dir.1 * size.1).min(0.0);
+        let hi = (dir.0 * size.0).max(0.0) + (dir.1 * size.1).max(0.0);
+        (lo, hi)
+    }
+
+    /// Desktop extent along `direction`, in pixels.
+    pub fn dir_span(&self) -> f32 {
+        let (lo, hi) = Self::proj_range(self.direction, self.desktop);
+        (hi - lo).max(1e-4)
+    }
+
+    /// Position along `direction` normalized 0..1 across the desktop:
+    /// 0 at the edge the sweep starts from, 1 at the edge it travels to.
+    /// Mirrors `ww_along` in the shaders.
+    pub fn dir_along(&self, duv: (f32, f32)) -> f32 {
+        let (px, py) = self.px(duv);
+        let (lo, hi) = Self::proj_range(self.direction, self.desktop);
+        ((px * self.direction.0 + py * self.direction.1 - lo) / (hi - lo).max(1e-4)).clamp(0.0, 1.0)
+    }
+
+    /// Perpendicular pixel coordinate along the direction rotated +90°
+    /// (in y-down space), measured from the far edge so it is >= 0.
+    /// Mirrors `ww_perp`.
+    pub fn dir_perp(&self, duv: (f32, f32)) -> f32 {
+        let perp = (-self.direction.1, self.direction.0);
+        let (px, py) = self.px(duv);
+        let (lo, _) = Self::proj_range(perp, self.desktop);
+        px * perp.0 + py * perp.1 - lo
+    }
+
+    /// [`Canvas::sweep`] generalized to `direction`: the fraction of the
+    /// sweep that has reached this output, where the output's interval is
+    /// its rect projected onto the direction axis. Reduces to `sweep()`
+    /// for the default rightward direction. Mirrors `ww_sweep_dir`.
+    pub fn sweep_dir(&self, p: f32) -> f32 {
+        if self.plane == Plane::Desktop {
+            return p.clamp(0.0, 1.0);
+        }
+        let (dlo, dhi) = Self::proj_range(self.direction, self.desktop);
+        let span = (dhi - dlo).max(1e-4);
+        let base = self.origin.0 * self.direction.0 + self.origin.1 * self.direction.1;
+        let (olo, ohi) = Self::proj_range(self.direction, self.size);
+        let a = (base + olo - dlo) / span;
+        let b = (base + ohi - dlo) / span;
+        ((p - (1.0 - b)) / (b - a).max(1e-4)).clamp(0.0, 1.0)
+    }
+
+    /// `dir_along` in picture space: `puv` is 0..1 over a picture of
+    /// `pic_size` pixels. Mirrors `ww_along_pic`.
+    pub fn pic_along(&self, puv: (f32, f32), pic_size: (f32, f32)) -> f32 {
+        let (lo, hi) = Self::proj_range(self.direction, pic_size);
+        let proj = (puv.0 * pic_size.0) * self.direction.0 + (puv.1 * pic_size.1) * self.direction.1;
+        ((proj - lo) / (hi - lo).max(1e-4)).clamp(0.0, 1.0)
+    }
+
+    /// Picture-uv offset for a slide of fraction `s`: moves the picture by
+    /// `s` of its full extent along `direction` (true pixel direction, so
+    /// diagonals stay diagonal on wide pictures). Mirrors `ww_pic_shift`.
+    pub fn pic_shift(&self, s: f32, pic_size: (f32, f32)) -> (f32, f32) {
+        let (lo, hi) = Self::proj_range(self.direction, pic_size);
+        let extent = hi - lo;
+        (
+            self.direction.0 * s * extent / pic_size.0.max(1.0),
+            self.direction.1 * s * extent / pic_size.1.max(1.0),
+        )
     }
 
     /// True when desktop uv lands exactly on source pixel centres, so presets that
@@ -380,6 +459,143 @@ impl OriginSpec {
                 let x = next() * w;
                 let y = next() * h;
                 (x.clamp(inset, w - inset), y.clamp(inset, h - inset))
+            }
+        }
+    }
+}
+
+/// Which way a directional transition travels, in desktop pixel space
+/// (y down): `right` is +x and the default, `down` is +y, `45deg` points
+/// down-right. `wipe`'s reveal edge moves this way; `slide`'s picture
+/// offsets this way (so the old image exits on the opposite side).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum DirectionSpec {
+    #[default]
+    Right,
+    Left,
+    Up,
+    Down,
+    UpRight,
+    DownRight,
+    DownLeft,
+    UpLeft,
+    /// Arbitrary angle in degrees, clockwise from +x (y down): 0=right, 90=down.
+    Angle(f32),
+    /// An exact unit vector, normalized on resolve.
+    Vector(f32, f32),
+    /// A fresh random direction (one of the eight named ones) per transition.
+    Random,
+}
+
+impl DirectionSpec {
+    pub fn parse(raw: &str) -> Result<DirectionSpec, String> {
+        let text = raw.trim().to_ascii_lowercase().replace('_', "-");
+        let err = || {
+            format!(
+                "unknown direction '{raw}' (use left, right, up, down, up-left, up-right, \
+                 down-left, down-right, random, <angle>deg, or X,Y)"
+            )
+        };
+        let spec = match text.as_str() {
+            "" | "right" | "east" | "r" => DirectionSpec::Right,
+            "left" | "west" | "l" => DirectionSpec::Left,
+            "up" | "north" | "u" => DirectionSpec::Up,
+            "down" | "south" | "d" => DirectionSpec::Down,
+            "up-right" | "upright" | "ur" | "ne" | "northeast" | "north-east" => {
+                DirectionSpec::UpRight
+            }
+            "down-right" | "downright" | "dr" | "se" | "southeast" | "south-east" => {
+                DirectionSpec::DownRight
+            }
+            "down-left" | "downleft" | "dl" | "sw" | "southwest" | "south-west" => {
+                DirectionSpec::DownLeft
+            }
+            "up-left" | "upleft" | "ul" | "nw" | "northwest" | "north-west" => {
+                DirectionSpec::UpLeft
+            }
+            "random" | "rand" => DirectionSpec::Random,
+            other => {
+                if let Some((xs, ys)) = other.split_once(',') {
+                    let x: f32 = xs.trim().parse().map_err(|_| err())?;
+                    let y: f32 = ys.trim().parse().map_err(|_| err())?;
+                    if x == 0.0 && y == 0.0 {
+                        return Err("direction '0,0' has no direction".into());
+                    }
+                    DirectionSpec::Vector(x, y)
+                } else if let Some(num) = other
+                    .strip_suffix("deg")
+                    .or_else(|| other.strip_suffix('°'))
+                    .or(Some(other))
+                {
+                    let deg: f32 = num.trim().parse().map_err(|_| err())?;
+                    DirectionSpec::Angle(deg)
+                } else {
+                    return Err(err());
+                }
+            }
+        };
+        Ok(spec)
+    }
+
+    pub fn name(&self) -> String {
+        match *self {
+            DirectionSpec::Right => "right".into(),
+            DirectionSpec::Left => "left".into(),
+            DirectionSpec::Up => "up".into(),
+            DirectionSpec::Down => "down".into(),
+            DirectionSpec::UpRight => "up-right".into(),
+            DirectionSpec::DownRight => "down-right".into(),
+            DirectionSpec::DownLeft => "down-left".into(),
+            DirectionSpec::UpLeft => "up-left".into(),
+            DirectionSpec::Angle(deg) => {
+                if deg.fract() == 0.0 {
+                    format!("{deg:.0}deg")
+                } else {
+                    format!("{deg}deg")
+                }
+            }
+            DirectionSpec::Vector(x, y) => format!("{x:.4},{y:.4}"),
+            DirectionSpec::Random => "random".into(),
+        }
+    }
+
+    /// Resolve to a unit vector in desktop pixel space (y down).
+    /// `seed` makes `Random` differ per transition.
+    pub fn resolve(&self, seed: u64) -> (f32, f32) {
+        const D: f32 = std::f32::consts::FRAC_1_SQRT_2;
+        match *self {
+            DirectionSpec::Right => (1.0, 0.0),
+            DirectionSpec::Left => (-1.0, 0.0),
+            DirectionSpec::Up => (0.0, -1.0),
+            DirectionSpec::Down => (0.0, 1.0),
+            DirectionSpec::UpRight => (D, -D),
+            DirectionSpec::DownRight => (D, D),
+            DirectionSpec::DownLeft => (-D, D),
+            DirectionSpec::UpLeft => (-D, -D),
+            DirectionSpec::Angle(deg) => {
+                let rad = deg.to_radians();
+                (rad.cos(), rad.sin())
+            }
+            DirectionSpec::Vector(x, y) => {
+                let len = (x * x + y * y).sqrt().max(1e-9);
+                (x / len, y / len)
+            }
+            DirectionSpec::Random => {
+                let mut s = seed | 1;
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                const EIGHT: [DirectionSpec; 8] = [
+                    DirectionSpec::Right,
+                    DirectionSpec::DownRight,
+                    DirectionSpec::Down,
+                    DirectionSpec::DownLeft,
+                    DirectionSpec::Left,
+                    DirectionSpec::UpLeft,
+                    DirectionSpec::Up,
+                    DirectionSpec::UpRight,
+                ];
+                EIGHT[(s % 8) as usize].resolve(seed)
             }
         }
     }
@@ -624,6 +840,12 @@ pub fn blend_rows(
     let radius = canvas.max_radius();
     let (cx, cy) = (dw * 0.5, dh * 0.5);
     let pi = std::f32::consts::PI;
+    // Directional coordinates, hoisted out of the pixel loop: position along
+    // the travel axis (pixels from the starting edge) and perpendicular to it.
+    let (dir_lo, dir_hi) = Canvas::proj_range(canvas.direction, canvas.desktop);
+    let dir_span = (dir_hi - dir_lo).max(1e-4);
+    let perp = (-canvas.direction.1, canvas.direction.0);
+    let (perp_lo, _) = Canvas::proj_range(perp, canvas.desktop);
 
     // Presets that only mix (no resampling) can read source pixels directly when the
     // mapping is pixel-aligned. That skips four texture taps and a float divide per
@@ -661,6 +883,8 @@ pub fn blend_rows(
             let di = dst_row + x * 4;
             let duv = (u0 + x as f32 * du, v);
             let px = duv.0 * dw;
+            let along_px = px * canvas.direction.0 + py * canvas.direction.1 - dir_lo;
+            let perp_px = px * perp.0 + py * perp.1 - perp_lo;
             let (a, b) = if direct {
                 let ix = (base.0 + x as f32).round().clamp(0.0, max_ix) as usize;
                 let si = src_row + ix * 4;
@@ -678,21 +902,26 @@ pub fn blend_rows(
             let color = match kind {
                 Builtin::Fade => mix(a, b, smoothstep(0.0, 1.0, p)),
                 Builtin::Wipe => {
-                    let m = ((p * (dw + FEATHER_PX) - px) / FEATHER_PX).clamp(0.0, 1.0);
+                    let m = ((p * (dir_span + FEATHER_PX) - along_px) / FEATHER_PX).clamp(0.0, 1.0);
                     mix(a, b, m)
                 }
                 Builtin::Slide => {
-                    // The old image slides out to the left, the new one follows it in, as
+                    // The old image slides out one way, the new one follows it in, as
                     // one strip sweeping the desktop. `source_uv` is picture space, and
-                    // the sweep makes one picture width equal one panel width, so the
-                    // move never leaves the crop and the edge stays at the same screen
-                    // position as the desktop-wide version.
+                    // the directional sweep makes one picture extent along the travel
+                    // axis equal one panel's extent along it, so the move never leaves
+                    // the crop and the seam stays at the same screen position as the
+                    // desktop-wide version. Mirrors shaders/slide.frag.
                     let (su, sv) = canvas.source_uv(duv);
-                    let q = canvas.sweep(p) + su;
-                    if q < 1.0 {
-                        imageutil::sample(from, src_w, src_h, q, sv)
+                    let s = canvas.sweep_dir(p);
+                    let pic = (src_w as f32, src_h as f32);
+                    let shift = canvas.pic_shift(s, pic);
+                    let total = canvas.pic_shift(1.0, pic);
+                    let q = (su + shift.0, sv + shift.1);
+                    if canvas.pic_along((su, sv), pic) < 1.0 - s {
+                        imageutil::sample(from, src_w, src_h, q.0, q.1)
                     } else {
-                        imageutil::sample(to, src_w, src_h, q - 1.0, sv)
+                        imageutil::sample(to, src_w, src_h, q.0 - total.0, q.1 - total.1)
                     }
                 }
                 Builtin::Circle => {
@@ -748,9 +977,9 @@ pub fn blend_rows(
                     mix(a, b, smoothstep(0.0, 1.0, p * ZOOM_FROM))
                 }
                 Builtin::Blinds => {
-                    let odd = (py / BAND_PX).floor() % 2.0;
+                    let odd = (perp_px / BAND_PX).floor() % 2.0;
                     let bp = (p * BLINDS_SPAN - odd * BLINDS_LAG).clamp(0.0, 1.0);
-                    let m = ((bp * (dw + FEATHER_PX) - px) / FEATHER_PX).clamp(0.0, 1.0);
+                    let m = ((bp * (dir_span + FEATHER_PX) - along_px) / FEATHER_PX).clamp(0.0, 1.0);
                     mix(a, b, m)
                 }
             };

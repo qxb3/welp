@@ -6,7 +6,7 @@ use std::time::Duration;
 use crate::daemon::{Backend, Daemon, DaemonConfig};
 use crate::ipc;
 use crate::timeline::Easing;
-use crate::transition::{Builtin, OriginSpec, Plane, ShaderLibrary};
+use crate::transition::{Builtin, DirectionSpec, OriginSpec, Plane, ShaderLibrary};
 
 pub const HELP: &str = "\
 welp — a fast, tiny Wayland wallpaper daemon with shader transitions
@@ -31,6 +31,7 @@ DAEMON OPTIONS
   -e, --easing <NAME>              default easing (default: in-out-cubic)
   -p, --plane <per-output|desktop> wallpaper layout (default: per-output)
   -g, --origin <WHERE>             radial origin (default: center)
+      --direction <DIR>            travel direction for wipe/slide/blinds (default: right)
   -w, --wallpaper <IMAGE>          wallpaper to show at startup
   -v, --verbose                    log output events and renderer details
 
@@ -41,6 +42,7 @@ SET OPTIONS
   -e, --easing <NAME>              easing for this change
   -p, --plane <per-output|desktop> wallpaper layout for this change
   -g, --origin <WHERE>             radial origin for this change
+      --direction <DIR>            travel direction for this change
 
 PLANES
   per-output   each monitor cover-crops the wallpaper to itself (default)
@@ -269,6 +271,9 @@ fn parse_daemon(args: &[String]) -> Result<DaemonConfig, String> {
             "-g" | "--origin" => {
                 config.origin = OriginSpec::parse(&value_at(args, &mut i)?)?;
             }
+            "--direction" => {
+                config.direction = DirectionSpec::parse(&value_at(args, &mut i)?)?;
+            }
             "-w" | "--wallpaper" => {
                 config.wallpaper = Some(PathBuf::from(value_at(args, &mut i)?));
             }
@@ -290,6 +295,7 @@ fn parse_set(args: &[String]) -> Result<Action, String> {
     let mut easing: Option<Easing> = None;
     let mut plane: Option<Plane> = None;
     let mut origin: Option<OriginSpec> = None;
+    let mut direction: Option<DirectionSpec> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -313,6 +319,9 @@ fn parse_set(args: &[String]) -> Result<Action, String> {
             }
             "-g" | "--origin" => {
                 origin = Some(OriginSpec::parse(&value_at(args, &mut i)?)?);
+            }
+            "--direction" => {
+                direction = Some(DirectionSpec::parse(&value_at(args, &mut i)?)?);
             }
             other if other.starts_with('-') => {
                 return Err(format!("unknown option '{other}' for set"))
@@ -355,6 +364,9 @@ fn parse_set(args: &[String]) -> Result<Action, String> {
     }
     if let Some(o) = origin {
         line.push_str(&format!(" origin={}", ipc::encode(&o.name())));
+    }
+    if let Some(d) = direction {
+        line.push_str(&format!(" direction={}", ipc::encode(&d.name())));
     }
     Ok(Action::Send(line))
 }

@@ -33,6 +33,7 @@ uniform vec2 u_output_origin;   // this output's top-left in desktop pixels
 uniform vec2 u_output_size;     // this output's size in desktop pixels
 uniform vec2 u_desktop_size;    // bounding box of all outputs
 uniform vec2 u_origin;          // effect origin in desktop pixels
+uniform vec2 u_direction;       // unit travel direction, desktop pixels (y down)
 uniform float u_radius;         // origin -> farthest desktop corner
 uniform float u_plane;          // 0 = per-output image, 1 = one desktop image
 vec2 ww_px(vec2 duv);           // desktop uv -> desktop pixels
@@ -43,6 +44,11 @@ vec2 ww_picture(vec2 duv);      // desktop uv -> 0..1 over the picture (see belo
 vec4 ww_from_p(vec2 puv);       // previous wallpaper at a picture position
 vec4 ww_to_p(vec2 puv);         // next wallpaper at a picture position
 float ww_sweep(float p);        // desktop-wide progress, seen from this output
+float ww_along(vec2 duv);       // 0..1 along u_direction across the desktop
+float ww_dir_span();            // desktop extent along u_direction, in pixels
+float ww_perp(vec2 duv);        // pixels perpendicular to u_direction
+float ww_sweep_dir(float p);    // ww_sweep generalized to u_direction
+float ww_along_pic(vec2 puv);   // ww_along in picture space
 float ww_dist(vec2 duv);        // 0 at u_origin, 1 at the farthest corner
 float ww_hash(vec2 p);          // stable 0..1 noise
 
@@ -53,6 +59,35 @@ void main() { /* write gl_FragColor */ }
 free: a circle is one circle, a wipe is one edge, and both carry on into the next
 monitor instead of starting over on each screen. `ww_from`/`ww_to` take desktop uv
 too and do the right thing for whichever image plane is selected.
+
+## Direction
+
+`--direction` (daemon default, overridable per `set`) sets `u_direction`: the unit
+vector, in desktop pixel space, that directional effects travel along. It accepts
+`left`, `right`, `up`, `down`, diagonals like `down-right`, an angle like `45deg`
+(degrees clockwise from +x, y down, so `90deg` is straight down), a raw vector like
+`1,0`, or `random`. The built-in `wipe`, `slide` and `blinds` are written against it —
+change the direction and they all turn together — and custom shaders get the same
+helpers instead of hardcoding an axis:
+
+```glsl
+void main() {
+    // A diagonal wipe in whatever direction was requested, feathered in pixels:
+    float feather = 120.0;
+    float span = ww_dir_span();
+    float m = clamp(
+        (u_progress * (span + feather) - ww_along(v_uv) * span) / feather,
+        0.0, 1.0);
+    gl_FragColor = mix(ww_from(v_uv), ww_to(v_uv), m);
+}
+```
+
+`ww_along` is the desktop coordinate projected onto `u_direction`, normalized 0 at the
+starting edge to 1 at the edge it travels to; `ww_perp` is the perpendicular pixel
+coordinate (for bands/staggering), and `ww_sweep_dir(p)` is `ww_sweep` generalized to
+the direction, for shaders that move the picture. Working in pixel-space projections
+means 45° stays 45° on screen whatever the desktop aspect, and the effect still crosses
+monitor borders as one desktop-wide motion.
 
 ## Moving the picture
 

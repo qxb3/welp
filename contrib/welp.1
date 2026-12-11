@@ -107,6 +107,13 @@ How the image is laid out over the outputs. See
 Start point for radial transitions. See
 .BR ORIGINS .
 .TP
+.BI \-\-direction " " DIR
+Travel direction for directional transitions (wipe, slide, blinds, and custom shaders
+using
+.BR ww_along ).
+See
+.BR DIRECTIONS .
+.TP
 .BR \-w ", " \-\-wallpaper " " IMAGE
 Wallpaper to show at startup. Without it the daemon waits for
 .BR "welp set" .
@@ -132,6 +139,9 @@ Plane for this change.
 .TP
 .BR \-g ", " \-\-origin " " WHERE
 Origin for this change.
+.TP
+.BI \-\-direction " " DIR
+Direction for this change.
 .SH PLANES
 .TP
 .B per\-output
@@ -157,6 +167,22 @@ desktop pixel. The origin is in desktop space, so a circle grows from one point 
 going into the next monitor.
 .B cursor
 asks the compositor (Hyprland) for the pointer position and falls back to the centre.
+.SH DIRECTIONS
+For
+.BR wipe ", " slide ", " blinds
+and custom shaders that use
+.BR ww_along :
+.BR right " (default), " left ", " up ", " down ", " up\-left ", " up\-right ", " down\-left ,
+.BR down\-right ", " random ,
+an angle in degrees such as
+.BR 45deg
+(clockwise from right, y down, so
+.BR 90deg
+is straight down), or an exact
+.IR X , Y
+vector. The direction is a desktop-space unit vector, so the sweep crosses monitor
+borders as one motion and custom shaders receive it as
+.BR u_direction .
 .SH SHADERS
 A transition may be any
 .B .frag

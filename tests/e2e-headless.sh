@@ -360,6 +360,44 @@ sys.exit(0 if best>40 else 1)" $rsamples \
     else
       bad "outgoing gif froze during wipe (samples:$rsamples last=$last_rgb)"
     fi
+    # Directional wipe: the reveal edge travels along --direction. Mid-way
+    # through a downward wipe to blue, the top is new and the bottom is old.
+    "$WELP_BIN" set "$WORK/red.png" --transition fade --duration 200 >/dev/null
+    sleep 0.8
+    ffmpeg -y -v error -f lavfi -i color=c=blue:s=320x180:d=1 "$WORK/blue.png"
+    "$WELP_BIN" set "$WORK/blue.png" --transition wipe --direction down --duration 3000 >/dev/null
+    sleep 1.5
+    grim "$WORK/dirwipe.png" >/dev/null 2>&1
+    dtop="$(classify "$(centre "$WORK/dirwipe.png" 640 60)")"
+    dbot="$(classify "$(centre "$WORK/dirwipe.png" 640 660)")"
+    if [ "$dtop" = "blue" ] && [ "$dbot" = "red" ]; then
+      ok "wipe --direction down reveals top-first (top=$dtop bottom=$dbot)"
+    else
+      bad "wipe --direction down wrong (top=$dtop bottom=$dbot)"
+    fi
+    # A user shader gets the same direction through u_direction/ww_along.
+    sleep 2.0
+    mkdir -p "$WORK/xdg-config/welp/shaders"
+    cat > "$WORK/xdg-config/welp/shaders/diagwipe.frag" <<'EOF'
+void main() {
+    float feather = 120.0;
+    float span = ww_dir_span();
+    float m = clamp(
+        (u_progress * (span + feather) - ww_along(v_uv) * span) / feather,
+        0.0, 1.0);
+    gl_FragColor = mix(ww_from(v_uv), ww_to(v_uv), m);
+}
+EOF
+    "$WELP_BIN" set "$WORK/red.png" --transition diagwipe --direction up --duration 3000 >/dev/null
+    sleep 1.5
+    grim "$WORK/dircustom.png" >/dev/null 2>&1
+    dtop="$(classify "$(centre "$WORK/dircustom.png" 640 60)")"
+    dbot="$(classify "$(centre "$WORK/dircustom.png" 640 660)")"
+    if [ "$dtop" = "blue" ] && [ "$dbot" = "red" ]; then
+      ok "custom shader follows --direction up via ww_along (top=$dtop bottom=$dbot)"
+    else
+      bad "custom shader direction wrong (top=$dtop bottom=$dbot)"
+    fi
   else
     skip "gl backend unavailable in this host's headless EGL ($(status | cut -d' ' -f1))"
   fi

@@ -56,6 +56,8 @@ pub struct Scene<'a> {
     pub plane: transition::Plane,
     /// Radial preset origin, desktop pixels.
     pub origin_px: (f32, f32),
+    /// Unit travel direction in desktop pixel space (see `u_direction`).
+    pub direction: (f32, f32),
 }
 
 /// Everything `draw` needs that is not already in [`Scene`]: the target
@@ -116,6 +118,7 @@ struct Locs {
     desktop_size: Option<glow::UniformLocation>,
     plane: Option<glow::UniformLocation>,
     origin: Option<glow::UniformLocation>,
+    direction: Option<glow::UniformLocation>,
     radius: Option<glow::UniformLocation>,
     from_flip: Option<glow::UniformLocation>,
     to_flip: Option<glow::UniformLocation>,
@@ -729,6 +732,7 @@ impl GlPainter {
                 scale: scene.geom.scale.max(1) as f32,
                 plane: scene.plane,
                 origin_px: scene.origin_px,
+                direction: scene.direction,
             };
             canvas.max_radius()
         };
@@ -823,6 +827,10 @@ impl GlPainter {
             self.gl.uniform_2_f32_slice(
                 locs.origin.as_ref(),
                 &[scene.origin_px.0, scene.origin_px.1],
+            );
+            self.gl.uniform_2_f32_slice(
+                locs.direction.as_ref(),
+                &[scene.direction.0, scene.direction.1],
             );
             self.gl.uniform_1_f32(locs.radius.as_ref(), radius);
 
@@ -1006,6 +1014,7 @@ impl Locs {
             output_origin: get("u_output_origin"),
             plane: get("u_plane"),
             origin: get("u_origin"),
+            direction: get("u_direction"),
             radius: get("u_radius"),
             from_flip: get("u_from_flip"),
             to_flip: get("u_to_flip"),
@@ -1106,14 +1115,26 @@ mod tests {
         image::save_buffer(&to_path, &to_buf, w as u32, h as u32, image::ColorType::Rgba8)
             .unwrap();
 
-        let canvas = Canvas::single(w, h);
+        let plain = Canvas::single(w, h);
+        let mut diag = Canvas::single(w, h);
+        // 30° rather than 45°: at exactly 45° on this small canvas the slide
+        // seam passes through pixel centres, so GPU interpolation flips the
+        // whole seam row to the other image (a test-geometry degeneracy).
+        diag.direction = crate::transition::DirectionSpec::Angle(30.0).resolve(1);
+        let mut failures = Vec::new();
+        for canvas in [plain, diag] {
+        let directional = canvas.direction != (1.0, 0.0);
         let geom = OutputGeom {
             origin: (0.0, 0.0),
             size: (w as f32, h as f32),
             scale: 1,
         };
-        let mut failures = Vec::new();
         for kind in Builtin::ALL {
+            if directional
+                && !matches!(*kind, Builtin::Wipe | Builtin::Slide | Builtin::Blinds)
+            {
+                continue;
+            }
             for p in [0.25f32, 0.5, 0.75] {
                 let mut cpu = vec![0u8; w * h * 4];
                 blend_rows(
@@ -1130,6 +1151,7 @@ mod tests {
                     desktop_size: (w as f32, h as f32),
                     plane: Plane::PerOutput,
                     origin_px: (w as f32 * 0.5, h as f32 * 0.5),
+                    direction: canvas.direction,
                 };
                 let gpu = painter.paint_offscreen(&scene).unwrap();
                 assert_eq!(gpu.len(), cpu.len());
@@ -1168,6 +1190,7 @@ mod tests {
                     ));
                 }
             }
+        }
         }
         let _ = std::fs::remove_dir_all(&dir);
         assert!(failures.is_empty(), "GPU/CPU parity failures:\n{}", failures.join("\n"));

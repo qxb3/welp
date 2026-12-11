@@ -251,6 +251,7 @@ impl Painter for CpuPainter {
             scale: geom.scale.max(1) as f32,
             plane,
             origin_px: (0.0, 0.0),
+            direction: (1.0, 0.0),
         };
         let (w, h) = canvas.source_size();
         <CpuPainter>::prepare(self, path, w, h)

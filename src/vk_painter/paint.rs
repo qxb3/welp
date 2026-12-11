@@ -45,6 +45,7 @@ impl VkPainter {
                 scale: scene.geom.scale.max(1) as f32,
                 plane: scene.plane,
                 origin_px: scene.origin_px,
+                direction: scene.direction,
             }
             .max_radius();
 
@@ -68,6 +69,7 @@ impl VkPainter {
                 to_709: if to.bt709 { 1.0 } else { 0.0 },
                 from_full: if from.full { 1.0 } else { 0.0 },
                 to_full: if to.full { 1.0 } else { 0.0 },
+                direction: [scene.direction.0, scene.direction.1],
             };
 
             let pipeline = self.pipeline_for(win, scene.transition)?;

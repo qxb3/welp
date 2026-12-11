@@ -39,6 +39,7 @@ uniform vec2 u_output_origin;
 uniform vec2 u_output_size;
 uniform vec2 u_desktop_size;
 uniform vec2 u_origin;
+uniform vec2 u_direction;
 uniform float u_radius;
 uniform float u_plane;
 uniform float u_from_flip;
@@ -75,6 +76,66 @@ float ww_sweep(float p) {
     float left = mix(u_output_origin.x / max(u_desktop_size.x, 1.0), 0.0, u_plane);
     float wide = mix(u_output_size.x / max(u_desktop_size.x, 1.0), 1.0, u_plane);
     return clamp((p - (1.0 - left - wide)) / max(wide, 1e-4), 0.0, 1.0);
+}
+
+// Directional helpers: u_direction is a unit vector in desktop pixel space
+// (y down). Rects are anchored at (0,0), so the projection range of a rect
+// of the given size onto a direction is captured by its negative/positive parts.
+vec2 ww_proj_range(vec2 dir, vec2 size) {
+    vec2 a = dir * size;
+    return vec2(min(0.0, a.x) + min(0.0, a.y), max(0.0, a.x) + max(0.0, a.y));
+}
+
+// 0 at the edge the sweep starts from, 1 at the edge it travels to.
+float ww_along(vec2 duv) {
+    vec2 r = ww_proj_range(u_direction, u_desktop_size);
+    return clamp((dot(ww_px(duv), u_direction) - r.x) / max(r.y - r.x, 1e-4), 0.0, 1.0);
+}
+
+// Desktop extent along u_direction, in pixels.
+float ww_dir_span() {
+    vec2 r = ww_proj_range(u_direction, u_desktop_size);
+    return max(r.y - r.x, 1e-4);
+}
+
+// Pixels perpendicular to u_direction (direction rotated +90°), from the far edge.
+float ww_perp(vec2 duv) {
+    vec2 p = vec2(-u_direction.y, u_direction.x);
+    vec2 r = ww_proj_range(p, u_desktop_size);
+    return dot(ww_px(duv), p) - r.x;
+}
+
+// ww_sweep generalized to u_direction: the output's interval is its rect
+// projected onto the direction axis. Reduces to ww_sweep for (1,0).
+float ww_sweep_dir(float p) {
+    if (u_plane > 0.5) {
+        return clamp(p, 0.0, 1.0);
+    }
+    vec2 des = ww_proj_range(u_direction, u_desktop_size);
+    vec2 outr = ww_proj_range(u_direction, u_output_size);
+    float span = max(des.y - des.x, 1e-4);
+    float a = (dot(u_output_origin, u_direction) + outr.x - des.x) / span;
+    float b = (dot(u_output_origin, u_direction) + outr.y - des.x) / span;
+    return clamp((p - (1.0 - b)) / max(b - a, 1e-4), 0.0, 1.0);
+}
+
+vec2 ww_pic_size() {
+    return mix(u_output_size, u_desktop_size, u_plane);
+}
+
+// ww_along in picture space (puv is 0..1 over the picture).
+float ww_along_pic(vec2 puv) {
+    vec2 pic = ww_pic_size();
+    vec2 r = ww_proj_range(u_direction, pic);
+    return clamp((dot(puv * pic, u_direction) - r.x) / max(r.y - r.x, 1e-4), 0.0, 1.0);
+}
+
+// Picture-uv offset for a slide of fraction s along u_direction by s of the
+// picture's full extent along that axis (true pixel direction).
+vec2 ww_pic_shift(float s) {
+    vec2 pic = ww_pic_size();
+    vec2 r = ww_proj_range(u_direction, pic);
+    return u_direction * (s * (r.y - r.x)) / max(pic, vec2(1.0));
 }
 
 vec3 ww_yuv2rgb(float y, vec2 uv, float m709, float full) {
@@ -171,6 +232,7 @@ layout(set = 0, binding = 2) uniform Params {
     float u_to_709;
     float u_from_full;
     float u_to_full;
+    vec2 u_direction;
 };
 
 layout(location = 0) out vec2 v_uv;
@@ -221,6 +283,7 @@ layout(set = 0, binding = 2) uniform Params {
     float u_to_709;
     float u_from_full;
     float u_to_full;
+    vec2 u_direction;
 };
 
 vec2 ww_px(vec2 duv) {
@@ -239,6 +302,66 @@ float ww_sweep(float p) {
     float left = mix(u_output_origin.x / max(u_desktop_size.x, 1.0), 0.0, u_plane);
     float wide = mix(u_output_size.x / max(u_desktop_size.x, 1.0), 1.0, u_plane);
     return clamp((p - (1.0 - left - wide)) / max(wide, 1e-4), 0.0, 1.0);
+}
+
+// Directional helpers: u_direction is a unit vector in desktop pixel space
+// (y down). Rects are anchored at (0,0), so the projection range of a rect
+// of the given size onto a direction is captured by its negative/positive parts.
+vec2 ww_proj_range(vec2 dir, vec2 size) {
+    vec2 a = dir * size;
+    return vec2(min(0.0, a.x) + min(0.0, a.y), max(0.0, a.x) + max(0.0, a.y));
+}
+
+// 0 at the edge the sweep starts from, 1 at the edge it travels to.
+float ww_along(vec2 duv) {
+    vec2 r = ww_proj_range(u_direction, u_desktop_size);
+    return clamp((dot(ww_px(duv), u_direction) - r.x) / max(r.y - r.x, 1e-4), 0.0, 1.0);
+}
+
+// Desktop extent along u_direction, in pixels.
+float ww_dir_span() {
+    vec2 r = ww_proj_range(u_direction, u_desktop_size);
+    return max(r.y - r.x, 1e-4);
+}
+
+// Pixels perpendicular to u_direction (direction rotated +90°), from the far edge.
+float ww_perp(vec2 duv) {
+    vec2 p = vec2(-u_direction.y, u_direction.x);
+    vec2 r = ww_proj_range(p, u_desktop_size);
+    return dot(ww_px(duv), p) - r.x;
+}
+
+// ww_sweep generalized to u_direction: the output's interval is its rect
+// projected onto the direction axis. Reduces to ww_sweep for (1,0).
+float ww_sweep_dir(float p) {
+    if (u_plane > 0.5) {
+        return clamp(p, 0.0, 1.0);
+    }
+    vec2 des = ww_proj_range(u_direction, u_desktop_size);
+    vec2 outr = ww_proj_range(u_direction, u_output_size);
+    float span = max(des.y - des.x, 1e-4);
+    float a = (dot(u_output_origin, u_direction) + outr.x - des.x) / span;
+    float b = (dot(u_output_origin, u_direction) + outr.y - des.x) / span;
+    return clamp((p - (1.0 - b)) / max(b - a, 1e-4), 0.0, 1.0);
+}
+
+vec2 ww_pic_size() {
+    return mix(u_output_size, u_desktop_size, u_plane);
+}
+
+// ww_along in picture space (puv is 0..1 over the picture).
+float ww_along_pic(vec2 puv) {
+    vec2 pic = ww_pic_size();
+    vec2 r = ww_proj_range(u_direction, pic);
+    return clamp((dot(puv * pic, u_direction) - r.x) / max(r.y - r.x, 1e-4), 0.0, 1.0);
+}
+
+// Picture-uv offset for a slide of fraction s along u_direction by s of the
+// picture's full extent along that axis (true pixel direction).
+vec2 ww_pic_shift(float s) {
+    vec2 pic = ww_pic_size();
+    vec2 r = ww_proj_range(u_direction, pic);
+    return u_direction * (s * (r.y - r.x)) / max(pic, vec2(1.0));
 }
 
 vec3 ww_yuv2rgb(float y, vec2 uv, float m709, float full) {

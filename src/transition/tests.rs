@@ -187,6 +187,7 @@ fn stitched_outputs_match_a_single_desktop_render() {
                         scale: 1.0,
                         plane,
                         origin_px,
+                        direction: (1.0, 0.0),
                     };
                     // The desktop plane samples the shared picture; the per-output
                     // plane samples that panel's own 1:1 crop of it.
@@ -268,6 +269,7 @@ fn circle_reaches_every_corner_and_is_a_circle() {
         scale: 1.0,
         plane: Plane::Desktop,
         origin_px: Canvas::desktop_centre((dw as f32, dh as f32)),
+        direction: (1.0, 0.0),
     };
     assert!((canvas.max_radius() - (100.0f32 * 100.0 + 50.0 * 50.0).sqrt()).abs() < 0.5);
 
@@ -359,6 +361,7 @@ fn direct_pixel_path_reads_the_right_source_pixels() {
         scale: 1.0,
         plane: Plane::Desktop,
         origin_px: Canvas::desktop_centre((dw as f32, dh as f32)),
+        direction: (1.0, 0.0),
     };
     assert!(canvas.pixel_aligned());
 
@@ -437,6 +440,7 @@ fn per_output_slide_rides_the_desktop_sweep() {
         scale: 1.0,
         plane: Plane::PerOutput,
         origin_px: (ox + ow as f32 / 2.0, oh as f32 / 2.0),
+        direction: (1.0, 0.0),
     };
     let (from, to) = (vec![0u8; ow * oh * 4], vec![255u8; ow * oh * 4]);
 
@@ -493,6 +497,7 @@ fn per_output_slide_scrolls_one_panel_width() {
         scale: 1.0,
         plane: Plane::PerOutput,
         origin_px: (150.0, 50.0),
+        direction: (1.0, 0.0),
     };
 
     let p = 5.0 / 6.0;
@@ -536,6 +541,7 @@ fn per_output_canvas_maps_to_its_own_crop() {
         scale: 1.0,
         plane: Plane::PerOutput,
         origin_px: Canvas::desktop_centre((2304.0, 768.0)),
+        direction: (1.0, 0.0),
     };
     let (u, v) = canvas.desktop_uv(0.0, 0.0);
     assert!((u - 1280.5 / 2304.0).abs() < 1e-6);
@@ -674,4 +680,120 @@ fn gl_and_vk_preambles_share_the_same_hash() {
         hash_body(SHADER_PREAMBLE_VK),
         "ww_hash differs between the GLES2 and Vulkan preambles"
     );
+}
+
+#[test]
+fn direction_parses_names_angles_vectors_and_roundtrips() {
+    let r = |s: &str| DirectionSpec::parse(s).unwrap().resolve(1);
+    assert_eq!(r("right"), (1.0, 0.0));
+    assert_eq!(r("Left"), (-1.0, 0.0));
+    assert_eq!(r("DOWN"), (0.0, 1.0));
+    assert_eq!(r("up"), (0.0, -1.0));
+    let d = std::f32::consts::FRAC_1_SQRT_2;
+    assert!((r("down-right").0 - d).abs() < 1e-6 && (r("down-right").1 - d).abs() < 1e-6);
+    assert!((r("nw").0 + d).abs() < 1e-6 && (r("nw").1 + d).abs() < 1e-6);
+    // Angle syntax: degrees clockwise from +x in y-down space.
+    assert!((r("45deg").0 - d).abs() < 1e-6 && (r("45deg").1 - d).abs() < 1e-6);
+    assert!((r("-90deg").0).abs() < 1e-6 && (r("-90deg").1 + 1.0).abs() < 1e-6);
+    assert!((r("270deg").1 + 1.0).abs() < 1e-6);
+    // Raw vectors normalize.
+    assert!((r("3,4").0 - 0.6).abs() < 1e-6 && (r("3,4").1 - 0.8).abs() < 1e-6);
+    assert!(DirectionSpec::parse("0,0").is_err());
+    assert!(DirectionSpec::parse("sideways").is_err());
+    assert_eq!(r(""), (1.0, 0.0)); // empty means the default, like OriginSpec
+    // name() round-trips through parse().
+    for spec in [
+        DirectionSpec::Right,
+        DirectionSpec::DownLeft,
+        DirectionSpec::Angle(33.0),
+        DirectionSpec::Angle(-12.5),
+        DirectionSpec::Vector(0.6, -0.8),
+        DirectionSpec::Random,
+    ] {
+        let again = DirectionSpec::parse(&spec.name()).unwrap();
+        let (ax, ay) = spec.resolve(7);
+        let (bx, by) = again.resolve(7);
+        assert!((ax - bx).abs() < 1e-3 && (ay - by).abs() < 1e-3, "{spec:?} via {}", spec.name());
+    }
+    // Random always resolves to a unit vector.
+    for seed in 1..32u64 {
+        let (x, y) = DirectionSpec::Random.resolve(seed);
+        assert!((x * x + y * y - 1.0).abs() < 1e-6, "seed {seed}");
+    }
+}
+
+#[test]
+fn directional_canvas_math_matches_shader_definitions() {
+    // Down: along is the y fraction; perp counts pixels from the right edge.
+    let mut c = Canvas::single(200, 100);
+    c.direction = (0.0, 1.0);
+    assert!(c.dir_along((0.5, 0.0)).abs() < 1e-6);
+    assert!((c.dir_along((0.5, 1.0)) - 1.0).abs() < 1e-6);
+    assert!((c.dir_along((0.5, 0.25)) - 0.25).abs() < 1e-6);
+    assert!((c.dir_perp((0.0, 0.5)) - 200.0).abs() < 1e-4);
+    assert!(c.dir_perp((1.0, 0.5)).abs() < 1e-4);
+    assert!((c.dir_span() - 100.0).abs() < 1e-4);
+
+    // Rightward sweep_dir reduces to the legacy sweep() on a panel canvas.
+    let c = Canvas {
+        origin: (320.0, 0.0),
+        size: (1920.0, 120.0),
+        desktop: (2560.0, 120.0),
+        scale: 1.0,
+        plane: Plane::PerOutput,
+        origin_px: (0.0, 0.0),
+        direction: (1.0, 0.0),
+    };
+    for p in [0.0, 0.1, 0.37, 0.5, 0.9, 1.0] {
+        assert!((c.sweep_dir(p) - c.sweep(p)).abs() < 1e-6, "p={p}");
+    }
+    // Leftward: the same panel takes its turn mirrored.
+    let mut l = c;
+    l.direction = (-1.0, 0.0);
+    assert!(l.sweep_dir(0.0).abs() < 1e-6);
+    assert!((l.sweep_dir(1.0) - 1.0).abs() < 1e-6);
+    assert!((l.sweep_dir(0.5) - 0.5).abs() < 1e-6);
+}
+
+#[test]
+fn wipe_and_blinds_follow_direction_on_cpu() {
+    let (from, to) = (vec![10u8; 64 * 64 * 4], {
+        let mut v = vec![0u8; 64 * 64 * 4];
+        for px in v.chunks_exact_mut(4) {
+            px.copy_from_slice(&[200, 210, 220, 255]);
+        }
+        v
+    });
+    let red = |img: &[u8], x: usize, y: usize| img[(y * 64 + x) * 4] as i32;
+
+    // Downward wipe at p=0.25: top is revealing, bottom is still old.
+    let mut c = Canvas::single(64, 64);
+    c.direction = (0.0, 1.0);
+    let out = render(Builtin::Wipe, &c, 0.25, &from, &to, 64, 64, 64, 64);
+    assert!(red(&out, 32, 0) > red(&out, 32, 63) + 30, "down wipe gradient");
+    assert_eq!(red(&out, 32, 63), 10);
+
+    // Leftward wipe mirrors it horizontally: the reveal travels left, so it
+    // starts at the right edge (along=0 there) and the left edge is still old.
+    c.direction = (-1.0, 0.0);
+    let out = render(Builtin::Wipe, &c, 0.25, &from, &to, 64, 64, 64, 64);
+    assert!(red(&out, 63, 32) > red(&out, 0, 32) + 30, "left wipe gradient");
+    assert_eq!(red(&out, 0, 32), 10);
+
+    // Downward blinds on a wide canvas: bands run vertically (perp = x), odd
+    // bands lag. At p=0.5 the far-right band (even) is done, the odd band
+    // near the left-centre is mid-sweep.
+    let (w, h) = (256usize, 256usize);
+    let from2 = vec![10u8; w * h * 4];
+    let mut to2 = vec![0u8; w * h * 4];
+    for px in to2.chunks_exact_mut(4) {
+        px.copy_from_slice(&[200, 210, 220, 255]);
+    }
+    let mut c = Canvas::single(w, h);
+    c.direction = (0.0, 1.0);
+    let out = render(Builtin::Blinds, &c, 0.5, &from2, &to2, w, h, w, h);
+    let at = |x: usize, y: usize| out[(y * w + x) * 4] as i32;
+    assert_eq!(at(255, 10), 200, "even band finished");
+    let mid = at(120, 10);
+    assert!(mid > 10 && mid < 200, "odd band mid-sweep, got {mid}");
 }

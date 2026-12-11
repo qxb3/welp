@@ -44,7 +44,7 @@ use crate::ipc::{self, IpcListener, Request};
 use crate::layout::{Compositor, HeadPos};
 use crate::painter::Painter;
 use crate::timeline::{Easing, Timeline};
-use crate::transition::{OriginSpec, Plane, ShaderLibrary};
+use crate::transition::{DirectionSpec, OriginSpec, Plane, ShaderLibrary};
 #[cfg(feature = "vulkan")]
 use crate::vk_painter::VkPainter;
 
@@ -77,6 +77,7 @@ pub struct DaemonConfig {
     pub wallpaper: Option<PathBuf>,
     pub plane: Plane,
     pub origin: OriginSpec,
+    pub direction: DirectionSpec,
     pub verbose: bool,
 }
 
@@ -90,6 +91,7 @@ impl Default for DaemonConfig {
             wallpaper: None,
             plane: Plane::default(),
             origin: OriginSpec::default(),
+            direction: DirectionSpec::default(),
             verbose: false,
         }
     }
@@ -174,6 +176,10 @@ pub struct Daemon {
     origin: OriginSpec,
     /// Resolved origin in desktop pixels.
     origin_px: (f32, f32),
+    /// Requested travel direction for directional transitions.
+    direction: DirectionSpec,
+    /// Resolved unit direction vector, desktop pixel space.
+    direction_vec: (f32, f32),
     wallpaper: Option<PathBuf>,
     /// Optional layout source: wlroots compositors report real head positions here,
     /// unlike `wl_output.geometry` which is almost always 0,0.
@@ -299,6 +305,8 @@ impl Daemon {
             plane: config.plane,
             origin: config.origin,
             origin_px: (0.0, 0.0),
+            direction: config.direction,
+            direction_vec: (1.0, 0.0),
             wallpaper: config.wallpaper.clone(),
             ipc,
             verbose: config.verbose,
@@ -378,6 +386,7 @@ impl Daemon {
             .unwrap_or(0x9E37_79B9_7F4A_7C15)
             | 1;
         self.origin_px = self.origin.resolve(self.desktop, cursor, seed);
+        self.direction_vec = self.direction.resolve(seed);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -390,6 +399,7 @@ impl Daemon {
         easing: Option<Easing>,
         plane: Option<Plane>,
         origin: Option<OriginSpec>,
+        direction: Option<DirectionSpec>,
     ) -> Result<String, String> {
         let path = normalize_path(path)?;
         self.user_config = crate::config::Config::load();
@@ -403,6 +413,7 @@ impl Daemon {
         let easing = easing.unwrap_or(self.easing);
         self.plane = plane.unwrap_or(self.plane);
         self.origin = origin.unwrap_or(self.origin);
+        self.direction = direction.unwrap_or(self.direction);
         self.refresh_origin();
         let targets = self.resolve_targets(outputs)?;
 
@@ -493,7 +504,7 @@ impl Daemon {
                     })
                     .collect();
                 format!(
-                    "ok backend={} renderer={} outputs={} transition={} duration={}ms easing={} plane={} origin={} desktop={}x{} layout={} animated={} anim_fps={} transition_fps={}",
+                    "ok backend={} renderer={} outputs={} transition={} duration={}ms easing={} plane={} origin={} direction={} desktop={}x{} layout={} animated={} anim_fps={} transition_fps={}",
                     self.painter.backend_name(),
                     self.painter.info(),
                     outputs.join(", "),
@@ -502,6 +513,7 @@ impl Daemon {
                     self.easing.name(),
                     self.plane.name(),
                     self.origin.name(),
+                    self.direction.name(),
                     self.desktop.0,
                     self.desktop.1,
                     self.layout_source,
@@ -568,9 +580,16 @@ impl Daemon {
                     },
                     None => None,
                 };
+                let direction = match req.param("direction") {
+                    Some(raw) => match DirectionSpec::parse(raw) {
+                        Ok(d) => Some(d),
+                        Err(e) => return format!("err {e}"),
+                    },
+                    None => None,
+                };
                 let path = PathBuf::from(path);
                 match self.apply(
-                    path.as_path(), &outputs, transition, duration, easing, plane, origin,
+                    path.as_path(), &outputs, transition, duration, easing, plane, origin, direction,
                 ) {
                     Ok(msg) => format!("ok {msg}"),
                     Err(e) => format!("err {e}"),
