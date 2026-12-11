@@ -349,7 +349,10 @@ if start_daemon gl "$WORK/gl-frames.log"; then
     done
     last_rgb=$(echo "$rsamples" | awk '{print $NF}')
     wdelta=$(( $(framelines "$WORK/gl-frames.log") - wipe_off ))
-    [ "$wdelta" -ge 240 ] && ok "transition paints at display rate by default ($wdelta frames in ~2.8s)" || bad "transition paint rate collapsed ($wdelta frames)"
+    # Floor is ~50fps: enough to catch a genuine collapse (single-digit fps)
+    # with margin for slow software rendering (CI llvmpipe paints at ~7ms,
+    # which caps this window near 180 frames where a fast host exceeds 240).
+    [ "$wdelta" -ge 140 ] && ok "transition paints at display rate by default ($wdelta frames in ~2.8s)" || bad "transition paint rate collapsed ($wdelta frames)"
     if python3 -c "
 import sys
 vals=[tuple(map(int,v.split(','))) for v in sys.argv[1:]]
