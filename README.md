@@ -7,13 +7,7 @@
 
 A very cool Wayland wallpaper daemon.
 
-[![eight transitions sweeping a two-monitor desktop](docs/demo.webp)](docs/demo.mp4)
-
-Two 960×540 headless outputs side by side (the thin dark line is the 12 px gap in the
-layout), `--plane desktop`, one shared clock: `fade`, `wipe`, `slide`, `circle`,
-`dissolve`, `ripple`, `zoom`, `blinds`. Each sweep is one desktop-wide animation that
-spans both screens rather than restarting on the second one.
-[Full 60 fps recording](docs/demo.mp4).
+![eight transitions sweeping a three-monitor desktop — two below, one above](docs/demo.mp4)
 
 - **One transition, one desktop.** Every preset — and every shader you write — works in
   *desktop* coordinates, so a circle is a single circle centred on the desk and a wipe
