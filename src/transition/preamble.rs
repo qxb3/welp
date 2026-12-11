@@ -105,18 +105,31 @@ float ww_perp(vec2 duv) {
     return dot(ww_px(duv), p) - r.x;
 }
 
-// ww_sweep generalized to u_direction: the output's interval is its rect
-// projected onto the direction axis. Reduces to ww_sweep for (1,0).
-float ww_sweep_dir(float p) {
+// ww_sweep generalized to an axis: the output's interval is its rect
+// projected onto that axis. Reduces to ww_sweep for (1,0).
+float ww_sweep_dir_d(float p, vec2 dir) {
     if (u_plane > 0.5) {
         return clamp(p, 0.0, 1.0);
     }
-    vec2 des = ww_proj_range(u_direction, u_desktop_size);
-    vec2 outr = ww_proj_range(u_direction, u_output_size);
+    vec2 des = ww_proj_range(dir, u_desktop_size);
+    vec2 outr = ww_proj_range(dir, u_output_size);
     float span = max(des.y - des.x, 1e-4);
-    float a = (dot(u_output_origin, u_direction) + outr.x - des.x) / span;
-    float b = (dot(u_output_origin, u_direction) + outr.y - des.x) / span;
+    float a = (dot(u_output_origin, dir) + outr.x - des.x) / span;
+    float b = (dot(u_output_origin, dir) + outr.y - des.x) / span;
     return clamp((p - (1.0 - b)) / max(b - a, 1e-4), 0.0, 1.0);
+}
+
+float ww_sweep_dir(float p) {
+    return ww_sweep_dir_d(p, u_direction);
+}
+
+// Slide axis: u_direction snapped to its dominant axis. Translating two
+// frame-sized pictures along a true diagonal leaves corner triangles that
+// neither covers (rendered as clamp-stretched wedges at the seam), so slide
+// travels along the dominant axis instead; wipe/blinds keep the exact angle.
+vec2 ww_slide_dir() {
+    vec2 d = u_direction;
+    return abs(d.x) >= abs(d.y) ? vec2(sign(d.x), 0.0) : vec2(0.0, sign(d.y));
 }
 
 vec2 ww_pic_size() {
@@ -124,18 +137,26 @@ vec2 ww_pic_size() {
 }
 
 // ww_along in picture space (puv is 0..1 over the picture).
-float ww_along_pic(vec2 puv) {
+float ww_along_pic_d(vec2 puv, vec2 dir) {
     vec2 pic = ww_pic_size();
-    vec2 r = ww_proj_range(u_direction, pic);
-    return clamp((dot(puv * pic, u_direction) - r.x) / max(r.y - r.x, 1e-4), 0.0, 1.0);
+    vec2 r = ww_proj_range(dir, pic);
+    return clamp((dot(puv * pic, dir) - r.x) / max(r.y - r.x, 1e-4), 0.0, 1.0);
 }
 
-// Picture-uv offset for a slide of fraction s along u_direction by s of the
-// picture's full extent along that axis (true pixel direction).
-vec2 ww_pic_shift(float s) {
+float ww_along_pic(vec2 puv) {
+    return ww_along_pic_d(puv, u_direction);
+}
+
+// Picture-uv offset for a slide of fraction s along dir by s of the
+// picture's full extent along that axis.
+vec2 ww_pic_shift_d(float s, vec2 dir) {
     vec2 pic = ww_pic_size();
-    vec2 r = ww_proj_range(u_direction, pic);
-    return u_direction * (s * (r.y - r.x)) / max(pic, vec2(1.0));
+    vec2 r = ww_proj_range(dir, pic);
+    return dir * (s * (r.y - r.x)) / max(pic, vec2(1.0));
+}
+
+vec2 ww_pic_shift(float s) {
+    return ww_pic_shift_d(s, u_direction);
 }
 
 vec3 ww_yuv2rgb(float y, vec2 uv, float m709, float full) {
@@ -331,18 +352,31 @@ float ww_perp(vec2 duv) {
     return dot(ww_px(duv), p) - r.x;
 }
 
-// ww_sweep generalized to u_direction: the output's interval is its rect
-// projected onto the direction axis. Reduces to ww_sweep for (1,0).
-float ww_sweep_dir(float p) {
+// ww_sweep generalized to an axis: the output's interval is its rect
+// projected onto that axis. Reduces to ww_sweep for (1,0).
+float ww_sweep_dir_d(float p, vec2 dir) {
     if (u_plane > 0.5) {
         return clamp(p, 0.0, 1.0);
     }
-    vec2 des = ww_proj_range(u_direction, u_desktop_size);
-    vec2 outr = ww_proj_range(u_direction, u_output_size);
+    vec2 des = ww_proj_range(dir, u_desktop_size);
+    vec2 outr = ww_proj_range(dir, u_output_size);
     float span = max(des.y - des.x, 1e-4);
-    float a = (dot(u_output_origin, u_direction) + outr.x - des.x) / span;
-    float b = (dot(u_output_origin, u_direction) + outr.y - des.x) / span;
+    float a = (dot(u_output_origin, dir) + outr.x - des.x) / span;
+    float b = (dot(u_output_origin, dir) + outr.y - des.x) / span;
     return clamp((p - (1.0 - b)) / max(b - a, 1e-4), 0.0, 1.0);
+}
+
+float ww_sweep_dir(float p) {
+    return ww_sweep_dir_d(p, u_direction);
+}
+
+// Slide axis: u_direction snapped to its dominant axis. Translating two
+// frame-sized pictures along a true diagonal leaves corner triangles that
+// neither covers (rendered as clamp-stretched wedges at the seam), so slide
+// travels along the dominant axis instead; wipe/blinds keep the exact angle.
+vec2 ww_slide_dir() {
+    vec2 d = u_direction;
+    return abs(d.x) >= abs(d.y) ? vec2(sign(d.x), 0.0) : vec2(0.0, sign(d.y));
 }
 
 vec2 ww_pic_size() {
@@ -350,18 +384,26 @@ vec2 ww_pic_size() {
 }
 
 // ww_along in picture space (puv is 0..1 over the picture).
-float ww_along_pic(vec2 puv) {
+float ww_along_pic_d(vec2 puv, vec2 dir) {
     vec2 pic = ww_pic_size();
-    vec2 r = ww_proj_range(u_direction, pic);
-    return clamp((dot(puv * pic, u_direction) - r.x) / max(r.y - r.x, 1e-4), 0.0, 1.0);
+    vec2 r = ww_proj_range(dir, pic);
+    return clamp((dot(puv * pic, dir) - r.x) / max(r.y - r.x, 1e-4), 0.0, 1.0);
 }
 
-// Picture-uv offset for a slide of fraction s along u_direction by s of the
-// picture's full extent along that axis (true pixel direction).
-vec2 ww_pic_shift(float s) {
+float ww_along_pic(vec2 puv) {
+    return ww_along_pic_d(puv, u_direction);
+}
+
+// Picture-uv offset for a slide of fraction s along dir by s of the
+// picture's full extent along that axis.
+vec2 ww_pic_shift_d(float s, vec2 dir) {
     vec2 pic = ww_pic_size();
-    vec2 r = ww_proj_range(u_direction, pic);
-    return u_direction * (s * (r.y - r.x)) / max(pic, vec2(1.0));
+    vec2 r = ww_proj_range(dir, pic);
+    return dir * (s * (r.y - r.x)) / max(pic, vec2(1.0));
+}
+
+vec2 ww_pic_shift(float s) {
+    return ww_pic_shift_d(s, u_direction);
 }
 
 vec3 ww_yuv2rgb(float y, vec2 uv, float m709, float full) {

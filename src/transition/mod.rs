@@ -312,37 +312,62 @@ impl Canvas {
     /// sweep that has reached this output, where the output's interval is
     /// its rect projected onto the direction axis. Reduces to `sweep()`
     /// for the default rightward direction. Mirrors `ww_sweep_dir`.
-    pub fn sweep_dir(&self, p: f32) -> f32 {
+    pub fn sweep_dir_d(&self, p: f32, dir: (f32, f32)) -> f32 {
         if self.plane == Plane::Desktop {
             return p.clamp(0.0, 1.0);
         }
-        let (dlo, dhi) = Self::proj_range(self.direction, self.desktop);
+        let (dlo, dhi) = Self::proj_range(dir, self.desktop);
         let span = (dhi - dlo).max(1e-4);
-        let base = self.origin.0 * self.direction.0 + self.origin.1 * self.direction.1;
-        let (olo, ohi) = Self::proj_range(self.direction, self.size);
+        let base = self.origin.0 * dir.0 + self.origin.1 * dir.1;
+        let (olo, ohi) = Self::proj_range(dir, self.size);
         let a = (base + olo - dlo) / span;
         let b = (base + ohi - dlo) / span;
         ((p - (1.0 - b)) / (b - a).max(1e-4)).clamp(0.0, 1.0)
     }
 
+    pub fn sweep_dir(&self, p: f32) -> f32 {
+        self.sweep_dir_d(p, self.direction)
+    }
+
+    /// `direction` snapped to its dominant axis, for `slide`: translating
+    /// frame-sized pictures along a true diagonal leaves corner triangles
+    /// neither covers (clamp-stretched smears at the seam), so slide
+    /// travels along the dominant axis instead. Mirrors `ww_slide_dir`.
+    pub fn slide_dir(&self) -> (f32, f32) {
+        let (dx, dy) = self.direction;
+        if dx.abs() >= dy.abs() {
+            (dx.signum(), 0.0)
+        } else {
+            (0.0, dy.signum())
+        }
+    }
+
     /// `dir_along` in picture space: `puv` is 0..1 over a picture of
     /// `pic_size` pixels. Mirrors `ww_along_pic`.
-    pub fn pic_along(&self, puv: (f32, f32), pic_size: (f32, f32)) -> f32 {
-        let (lo, hi) = Self::proj_range(self.direction, pic_size);
-        let proj = (puv.0 * pic_size.0) * self.direction.0 + (puv.1 * pic_size.1) * self.direction.1;
+    pub fn pic_along_d(&self, puv: (f32, f32), pic_size: (f32, f32), dir: (f32, f32)) -> f32 {
+        let (lo, hi) = Self::proj_range(dir, pic_size);
+        let proj = (puv.0 * pic_size.0) * dir.0 + (puv.1 * pic_size.1) * dir.1;
         ((proj - lo) / (hi - lo).max(1e-4)).clamp(0.0, 1.0)
+    }
+
+    pub fn pic_along(&self, puv: (f32, f32), pic_size: (f32, f32)) -> f32 {
+        self.pic_along_d(puv, pic_size, self.direction)
     }
 
     /// Picture-uv offset for a slide of fraction `s`: moves the picture by
     /// `s` of its full extent along `direction` (true pixel direction, so
     /// diagonals stay diagonal on wide pictures). Mirrors `ww_pic_shift`.
-    pub fn pic_shift(&self, s: f32, pic_size: (f32, f32)) -> (f32, f32) {
-        let (lo, hi) = Self::proj_range(self.direction, pic_size);
+    pub fn pic_shift_d(&self, s: f32, pic_size: (f32, f32), dir: (f32, f32)) -> (f32, f32) {
+        let (lo, hi) = Self::proj_range(dir, pic_size);
         let extent = hi - lo;
         (
-            self.direction.0 * s * extent / pic_size.0.max(1.0),
-            self.direction.1 * s * extent / pic_size.1.max(1.0),
+            dir.0 * s * extent / pic_size.0.max(1.0),
+            dir.1 * s * extent / pic_size.1.max(1.0),
         )
+    }
+
+    pub fn pic_shift(&self, s: f32, pic_size: (f32, f32)) -> (f32, f32) {
+        self.pic_shift_d(s, pic_size, self.direction)
     }
 
     /// True when desktop uv lands exactly on source pixel centres, so presets that
@@ -913,12 +938,13 @@ pub fn blend_rows(
                     // the crop and the seam stays at the same screen position as the
                     // desktop-wide version. Mirrors shaders/slide.frag.
                     let (su, sv) = canvas.source_uv(duv);
-                    let s = canvas.sweep_dir(p);
+                    let sd = canvas.slide_dir();
+                    let s = canvas.sweep_dir_d(p, sd);
                     let pic = (src_w as f32, src_h as f32);
-                    let shift = canvas.pic_shift(s, pic);
-                    let total = canvas.pic_shift(1.0, pic);
+                    let shift = canvas.pic_shift_d(s, pic, sd);
+                    let total = canvas.pic_shift_d(1.0, pic, sd);
                     let q = (su + shift.0, sv + shift.1);
-                    if canvas.pic_along((su, sv), pic) < 1.0 - s {
+                    if canvas.pic_along_d((su, sv), pic, sd) < 1.0 - s {
                         imageutil::sample(from, src_w, src_h, q.0, q.1)
                     } else {
                         imageutil::sample(to, src_w, src_h, q.0 - total.0, q.1 - total.1)

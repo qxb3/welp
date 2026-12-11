@@ -398,6 +398,20 @@ EOF
     else
       bad "custom shader direction wrong (top=$dtop bottom=$dbot)"
     fi
+    # Diagonal slide snaps to its dominant axis (45deg -> horizontal here):
+    # mid-transition the seam is a clean vertical line, old left / new right,
+    # with no stretched corner wedges.
+    sleep 2.0
+    "$WELP_BIN" set "$WORK/blue.png" --transition slide --direction 45deg --duration 3000 >/dev/null
+    sleep 1.5
+    grim "$WORK/slidediag.png" >/dev/null 2>&1
+    dleft="$(classify "$(centre "$WORK/slidediag.png" 300 360)")"
+    dright="$(classify "$(centre "$WORK/slidediag.png" 2000 360)")"
+    if [ "$dleft" = "red" ] && [ "$dright" = "blue" ]; then
+      ok "slide --direction 45deg snaps to dominant axis, seam synced (left=$dleft right=$dright)"
+    else
+      bad "slide --direction 45deg wrong (left=$dleft right=$dright)"
+    fi
   else
     skip "gl backend unavailable in this host's headless EGL ($(status | cut -d' ' -f1))"
   fi

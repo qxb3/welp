@@ -183,6 +183,9 @@ is straight down), or an exact
 vector. The direction is a desktop-space unit vector, so the sweep crosses monitor
 borders as one motion and custom shaders receive it as
 .BR u_direction .
+.BR slide
+snaps its travel to the direction's dominant axis (a true diagonal slide of
+frame-sized pictures would leave stretched corner triangles at the seam).
 .SH SHADERS
 A transition may be any
 .B .frag

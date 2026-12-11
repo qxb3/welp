@@ -89,6 +89,12 @@ the direction, for shaders that move the picture. Working in pixel-space project
 means 45° stays 45° on screen whatever the desktop aspect, and the effect still crosses
 monitor borders as one desktop-wide motion.
 
+One exception: `slide` snaps its travel to the direction's dominant axis. Translating
+two frame-sized pictures along a true diagonal leaves corner triangles that neither
+picture covers — they show up as stretched smears at the seam — so a diagonal
+`--direction` slides horizontally or vertically (whichever component dominates) while
+`wipe`/`blinds` and custom shaders using `ww_along` follow the exact angle.
+
 ## Moving the picture
 
 A shader that *moves the picture* rather than drawing a shape over it should work in

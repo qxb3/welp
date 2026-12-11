@@ -753,6 +753,18 @@ fn directional_canvas_math_matches_shader_definitions() {
     assert!(l.sweep_dir(0.0).abs() < 1e-6);
     assert!((l.sweep_dir(1.0) - 1.0).abs() < 1e-6);
     assert!((l.sweep_dir(0.5) - 0.5).abs() < 1e-6);
+
+    // Slide snaps to the dominant axis (diagonal translation of frame-sized
+    // pictures would leave clamp-stretched corner triangles at the seam).
+    let mut c = Canvas::single(64, 64);
+    c.direction = (0.6, 0.8);
+    assert_eq!(c.slide_dir(), (0.0, 1.0));
+    c.direction = (0.8, 0.6);
+    assert_eq!(c.slide_dir(), (1.0, 0.0));
+    c.direction = (-0.3, -0.95);
+    assert_eq!(c.slide_dir(), (0.0, -1.0));
+    c.direction = (0.0, -1.0);
+    assert_eq!(c.slide_dir(), (0.0, -1.0));
 }
 
 #[test]
