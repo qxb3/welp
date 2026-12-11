@@ -122,7 +122,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       # `gh release create` runs git commands, so it needs a repository here.
+      # Full history + tags so the notes step can find the previous tag.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: resolve the version
         run: |
           tag="${{ inputs.tag || github.ref_name }}"
@@ -135,11 +138,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Every commit in the release, oldest first, as `@author subject`. Commits whose
+          # Commits since the previous tag only (not the whole history reachable
+          # from this tag), oldest first, as `@author subject`. Commits whose
           # author has no GitHub account fall back to the name on the commit.
-          gh api --paginate "repos/${GITHUB_REPOSITORY}/commits?sha=${TAG}&per_page=100" \
-            --jq '.[] | "@\(.author.login // .commit.author.name) \(.commit.message | split("\n")[0])"' \
-            | tac > notes.md
+          # The previous tag is the nearest ancestor tag, so rebuilding an old
+          # tag still diffs against the right base. With no previous tag (first
+          # release) fall back to the full history.
+          prev="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
+          echo "previous tag: ${prev:-<none>}"
+          if [ -n "$prev" ]; then
+            gh api "repos/${GITHUB_REPOSITORY}/compare/${prev}...${TAG}" \
+              --jq '.commits[] | "@\(.author.login // .commit.author.name) \(.commit.message | split("\n")[0])"' \
+              > notes.md
+          else
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/commits?sha=${TAG}&per_page=100" \
+              --jq '.[] | "@\(.author.login // .commit.author.name) \(.commit.message | split("\n")[0])"' \
+              | tac > notes.md
+          fi
           echo "notes.md: $(wc -l < notes.md) lines"
       - name: publish
         env:
