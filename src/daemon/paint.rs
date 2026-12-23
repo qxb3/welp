@@ -222,9 +222,14 @@ impl Daemon {
                         Some(since) => now.saturating_duration_since(since) > Duration::from_millis(50),
                         None => true,
                     };
-                    let due_ok = !self.transition_capped(out)
-                        || now + Duration::from_millis(2) >= out.transition_due;
-                    if (out.needs_paint || stalled) && due_ok {
+                    let cap_due = now + Duration::from_millis(2) >= out.transition_due;
+                    let due_ok = !self.transition_capped(out) || cap_due;
+                    // When frame callbacks stop (occluded surface) the safety net
+                    // watches the transition's due cadence too: buffer-release
+                    // events from our own commits wake poll immediately, so
+                    // painting on every stalled wakeup would spin the loop.
+                    let stalled_due = stalled && cap_due;
+                    if (out.needs_paint && due_ok) || stalled_due {
                         self.paint_output(idx);
                     }
                 }

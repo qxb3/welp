@@ -232,9 +232,6 @@ impl GlPainter {
         // SAFETY: the context was just created on `display` by the caller;
         // making it current (surfaceless) is the first use.
         unsafe {
-        // Do not block the daemon loop on any one monitor's vsync.
-        let _ = egl.swap_interval(display, 0);
-
         // A current context is required before glow introspects GL_VERSION.
         egl.make_current(display, None, None, Some(context))
             .map_err(|e| format!("eglMakeCurrent failed: {e:?}"))?;
@@ -669,6 +666,10 @@ impl GlPainter {
                     Some(self.context),
                 )
                 .map_err(|e| format!("eglMakeCurrent failed: {e:?}"))?;
+            // Do not block the daemon loop on any one monitor's vsync.
+            // eglSwapInterval applies to the window of the current surface,
+            // so it must be called after make_current, per output.
+            let _ = self.egl.swap_interval(self.display, 0);
             self.current = Some(key);
         }
 
